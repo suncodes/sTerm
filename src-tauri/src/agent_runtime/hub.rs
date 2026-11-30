@@ -535,6 +535,7 @@ impl Hub {
         self.inner.lock().unwrap().records.values().any(|r| r.session.agent == agent && r.session.session_id == native_id && r.session.state != "exited")
     }
 
+    #[cfg(test)]
     pub fn has_tab(&self, tab: u32, generation: u32) -> bool {
         self.inner.lock().unwrap().records.values().any(|r| r.session.tab_id == tab && r.session.generation == generation)
     }

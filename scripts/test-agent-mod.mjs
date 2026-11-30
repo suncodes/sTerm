@@ -101,6 +101,16 @@ test("Claude history keeps interleaved blocks and plain string tool results read
   assert.deepEqual(items.map(item=>item.kind),["assistant","thinking","tool","assistant"]);assert.equal(items[2].text,"native output");
 });
 
+test("Claude history hides injected system reminders while retaining the real user text",async()=>{
+  const reminderOne="<system-reminder>\nProject instructions and environment context.\n</system-reminder>";
+  const reminderTwo="<system-reminder>\nAdditional tool and skill context.\n</system-reminder>";
+  const h=await modHarness([{role:"user",content:[{type:"text",text:reminderOne},{type:"text",text:reminderTwo},{type:"text",text:"真实用户输入"}]}]);
+  await h.flush();
+  const items=h.events.find(event=>event.type==="items").items;
+  assert.deepEqual(items.map(item=>item.text),["真实用户输入"]);
+  assert(!items.some(item=>item.text.includes("system-reminder")));
+});
+
 test("Claude only native task notifications complete an observed background task",async()=>{
   const h=await modHarness();
   await h.invoke("tool.call",{tool:"Bash",tool_use_id:"bg",command:"sleep",run_in_background:true},async()=>({result:{backgroundTaskId:"job"}})).result;

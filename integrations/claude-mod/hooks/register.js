@@ -6,6 +6,7 @@ let queue = [];
 let currentActivity = {};
 const loops = new Map(), requests = new Map(), toolCalls = new Map();
 const clipped = value => String(value || "").slice(0, 48000);
+const injectedText = value => typeof value === "string" && /^\s*<system-reminder>[\s\S]*<\/system-reminder>\s*$/i.test(value);
 const emit = event => { if(event.type==="activity")currentActivity=event.value;if (queue.length < 512) queue.push(event); else needsSnapshot = true; };
 const taskInfo = new Map();
 const transcripts = new Map(), turnRecords = new Map(), backgroundTasks = new Map();
@@ -120,13 +121,14 @@ async function history($, agentId = "") {
     for (let index = 0; index < messages.length; index++) {
       const message = messages[index];
       for(const [blockIndex,block] of (Array.isArray(message.content)?message.content:typeof message.content==="string"?[{type:"text",text:message.content}]:[]).entries()) {
+        if(message.role === "user" && block.type === "text" && injectedText(block.text)) continue;
         const base={id:prefix+"history-"+index+"-"+blockIndex,status:"completed",title:"",turnId:"",agentId,data:{type:block.type}};
         if(block.type==="text"||block.type==="thinking")items.push({...base,kind:block.type==="thinking"?"thinking":message.role,text:clipped(block.text||block.thinking)});
         else if(block.type==="tool_use")items.push({...base,id:prefix+block.id,kind:"tool",title:block.name,text:"",data:{type:"claudeTool",input:block.input}});
         else if(block.type==="tool_result") {const call=items.find(row=>row.id===prefix+block.tool_use_id);if(call){call.text=clipped(toolSummary(block));call.status=block.is_error?"error":"completed";call.data.result=boundedData(block);}}
         else if(["image","document","audio"].includes(block.type))items.push({...base,kind:"image",title:block.type==="image"?"图片附件":"媒体附件",text:"",data:{type:block.type,source:block.source}});
       }
-      if (!message.content && message.text) items.push({ id: prefix + "history-" + index, kind: message.role, text: clipped(message.text), status: "completed", title: "", turnId: "", agentId });
+      if (!message.content && message.text && !(message.role === "user" && injectedText(message.text))) items.push({ id: prefix + "history-" + index, kind: message.role, text: clipped(message.text), status: "completed", title: "", turnId: "", agentId });
       for (const tool of message.toolUses || []) {
         items.push({ id: prefix + "tool-" + (tool.tool_use_id || index + "-" + items.length), kind: "tool", agentId,
           title: tool.name || tool.tool || "工具", text: clipped(toolSummary(tool)),
