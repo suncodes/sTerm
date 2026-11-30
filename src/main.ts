@@ -66,6 +66,7 @@ async function main(): Promise<void> {
 
   const overlay = new AgentOverlay((id) => tabs.activate(id));
   let remote: RemoteController | undefined;
+  let renderAgentAccess: (() => void) | undefined;
   const notifications = new FeishuNotifications();
 
   // 多标签终端
@@ -79,6 +80,7 @@ async function main(): Promise<void> {
     onSearchOpen: () => openSearch(),
     onSessionsChange: (manager) => {
       overlay.sync(manager.sessions, manager.active?.id);
+      renderAgentAccess?.();
       void remote?.sync().catch(error => showToast("同步远程会话权限失败：" + String(error)));
     },
     getTermFontSize: () => currentTermFont,
@@ -96,7 +98,7 @@ async function main(): Promise<void> {
 
   remote = new RemoteController(tabs);
   await remote.init();
-  setupAgentAccess(tabs, remote);
+  renderAgentAccess = setupAgentAccess(tabs, remote);
   await notifications.init(tabs).catch(() => showToast("飞书通知初始化失败"));
 
   void overlay.init().then(() => overlay.sync(tabs.sessions, tabs.active?.id)).catch((error) => {

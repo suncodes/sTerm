@@ -107,14 +107,15 @@ async fn launch(AxumState(app):AxumState<AppHandle>,Path(id):Path<String>,Connec
     let binding=authorized(&app,&id,&headers,peer)?;
     if !["claude","codex"].contains(&request.agent.as_str())||request.args.len()>100||request.args.iter().any(|a|a.len()>32768||a.contains('\0')){return Err(failure("无效的 Agent 参数"))}
     let program=launcher::executable(&request.agent).map_err(failure)?;
+    if !enabled(&app)||app.state::<crate::remote::RemoteState>().current().is_none(){return Ok(Json(json!({"passthrough":true,"program":program})))}
     let options=if request.agent=="codex"{codex_options(&request.args,&request.cwd)}else if interactive_claude(&request.args){Some(Options{cwd:request.cwd.clone(),tui:request.args.clone(),settings:json!({}),..Default::default()})}else{None};
     let Some(mut options)=options else{return Ok(Json(json!({"passthrough":true,"program":program,"message":"当前命令或参数使用原生 CLI，未接入网页 Agent 模式。"})))};
-    if !enabled(&app){return Ok(Json(json!({"passthrough":true,"program":program})))}
     let state=app.state::<State>();
     if state.hub.list(false)["sessions"].as_array().is_some_and(|rows|rows.iter().any(|row|row["tabId"]==binding.tab&&row["generation"]==binding.generation&&row["state"]!="exited")){return Err(failure("此终端已有 Agent 会话"))}
     if !PathBuf::from(&options.cwd).is_absolute(){
         options.cwd=PathBuf::from(&request.cwd).join(&options.cwd).to_string_lossy().into_owned();
     }
+    options.cwd=std::path::absolute(&options.cwd).map_err(failure)?.to_string_lossy().into_owned();
     state.hub.retire(binding.tab,binding.generation);
     if !PathBuf::from(&options.cwd).is_dir(){return Err(failure("工作目录不存在"))}
     let launch=match launcher::prepare_arguments(&app,&state,binding.tab,binding.generation,&request.agent,&options.cwd,options.resume,options.settings,options.tui).await{
@@ -148,7 +149,6 @@ async fn finish(AxumState(app):AxumState<AppHandle>,Path(id):Path<String>,Connec
 }
 impl ShellState{
     pub async fn bootstrap(&self,app:&AppHandle,tab:u32,generation:u32)->Result<Option<Bootstrap>,String>{
-        if !enabled(app){return Ok(None)}
         let directory=crate::app_dirs::directory(app,"data")?.join("agent-runtime").join("shell");
         fs::create_dir_all(&directory).map_err(|e|e.to_string())?;
         let script=directory.join("agent-shell.ps1");

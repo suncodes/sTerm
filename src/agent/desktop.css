@@ -1,7 +1,9 @@
-/* 延续 sTerm 设置与终端布局，不增加独立 Agent 管理窗口。 */
-#term-wrap{display:flex;flex-direction:column}
-#panes{flex:1;min-height:0;position:relative;inset:auto}
-.agent-share-strip{min-height:30px;flex-shrink:0;display:flex;align-items:center;gap:10px;border-bottom:1px solid var(--border);padding:0 12px;background:var(--bg);color:var(--fg-dim);font-size:10px}
-.agent-share-strip[hidden]{display:none}
-.agent-share-strip>span{flex:1}
-.agent-share-strip>button{border:0;background:transparent;color:var(--accent);font:inherit;min-height:29px;padding:0 5px;cursor:pointer}
+/* 状态入口复用固定底栏，不改变终端的可用尺寸。 */
+#statusbar{min-width:0;overflow:hidden;white-space:nowrap}
+#status-hint{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;text-align:right}
+#status-size,#status-agent{flex-shrink:0;white-space:nowrap}
+#status-remote{display:inline-flex;align-items:center;gap:5px;flex-shrink:0;height:24px;padding:0 6px;border:0;border-radius:3px;background:transparent;color:var(--fg-dim);font:inherit;white-space:nowrap;cursor:pointer}
+#status-remote[hidden]{display:none}
+#status-remote::before{content:"";width:5px;height:5px;border-radius:50%;background:var(--green);opacity:.8}
+#status-remote:hover{background:var(--bg-hover);color:var(--fg)}
+#status-remote:focus-visible{outline:1px solid var(--accent);outline-offset:-2px}

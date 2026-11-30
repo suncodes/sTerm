@@ -4,6 +4,17 @@ All notable changes to sTerm are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-29
+
+### Changed
+
+- Connect new Claude/Codex launches to Agent mode only while remote access and automatic access are enabled; keep existing sessions running when either setting changes.
+- Move the desktop Agent access strip into the fixed footer, update tab-specific details immediately, and preserve terminal geometry and scroll position.
+
+### Fixed
+
+- Pass the resolved workspace explicitly to remote Codex terminals so the native /resume picker retains its default directory filter.
+
 ## [0.2.8] - 2026-11-28
 
 ### Added

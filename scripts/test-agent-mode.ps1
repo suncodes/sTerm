@@ -1,4 +1,4 @@
-param([string]$ChromePath, [string]$Python="python", [switch]$KeepArtifacts, [switch]$FocusInteractions, [switch]$BackgroundOnly, [switch]$SafetyOnly)
+param([string]$ChromePath, [string]$Python="python", [switch]$KeepArtifacts, [switch]$FocusInteractions, [switch]$BackgroundOnly, [switch]$SafetyOnly, [switch]$AccessOnly)
 $ErrorActionPreference="Stop"
 if($PSVersionTable.PSVersion.Major -lt 7){throw "请使用 PowerShell 7 (pwsh) 运行隔离验证。"}
 $workspace=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot ".."))
@@ -93,6 +93,7 @@ screen_reader_detection_done = true
     }finally{Pop-Location}
     $values=$baseEnv.Clone()
     $values.STERM_DEV_DATA_DIR="$task/appdata";$values.STERM_DEV_PROBE="1"
+    if($AccessOnly){$values.STERM_DEV_CAPTURE_TERMINAL="1"}
     $values.CODEX_HOME="$task/codex";$values.CLAUDE_CONFIG_DIR="$task/claude"
     $values.CLAUDE_CODE_TMPDIR="$task/temp/claude"
     $values.ANTHROPIC_BASE_URL=$endpoint;$values.ANTHROPIC_API_KEY="sk-ant-sterm-mod-isolated-placeholder"
@@ -105,15 +106,21 @@ screen_reader_detection_done = true
         if([DateTime]::UtcNow -gt $deadline){throw "隔离应用未报告驱动就绪。"}
         Start-Sleep -Milliseconds 100
     }
-    foreach($row in @(@(900,"claude"),@(901,"codex"),@(902,"claude"),@(903,"codex"))){
-        Drive @{action="spawn";tab=$row[0];agent=$row[1];cwd="$task/workspace"}|Out-Null
+    if($AccessOnly){
+        & $Python -X utf8 "$PSScriptRoot/test-agent-access.py" "$task"
+        if($LASTEXITCODE){throw "Agent 接入生命周期验证失败。"}
+    }else{
+        Drive @{action="remote"}|Out-Null
+        foreach($row in @(@(900,"claude"),@(901,"codex"),@(902,"claude"),@(903,"codex"))){
+            Drive @{action="spawn";tab=$row[0];agent=$row[1];cwd="$task/workspace"}|Out-Null
+        }
+        $browserArgs=@("-X","utf8","$PSScriptRoot/test-agent-browser.py",$task,$ChromePath)
+        if($FocusInteractions){$browserArgs+="--focus-interactions"}
+        if($BackgroundOnly){$browserArgs+="--background-only"}
+        if($SafetyOnly){$browserArgs+="--safety-only"}
+        & $Python @browserArgs
+        if($LASTEXITCODE){throw "Chrome Agent 集成验证失败。"}
     }
-    $browserArgs=@("-X","utf8","$PSScriptRoot/test-agent-browser.py",$task,$ChromePath)
-    if($FocusInteractions){$browserArgs+="--focus-interactions"}
-    if($BackgroundOnly){$browserArgs+="--background-only"}
-    if($SafetyOnly){$browserArgs+="--safety-only"}
-    & $Python @browserArgs
-    if($LASTEXITCODE){throw "Chrome Agent 集成验证失败。"}
     $passed=$true
 }finally{
     if($dev -and -not $dev.HasExited){
@@ -137,4 +144,7 @@ screen_reader_detection_done = true
         if(Test-Path -LiteralPath "$task"){throw "临时目录仍存在：$task"}
     }
 }
-if($passed){Write-Output "PASS 隔离 sTerm + 两个 Claude + 两个 Codex + Google Chrome；临时进程已退出。"}
+if($passed){
+    if($AccessOnly){Write-Output "PASS 独立 sTerm 接入开关、原生 CLI 生命周期与 Codex 目录筛选；临时进程已退出。"}
+    else{Write-Output "PASS 隔离 sTerm + 两个 Claude + 两个 Codex + Google Chrome；临时进程已退出。"}
+}

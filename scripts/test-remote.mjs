@@ -243,7 +243,7 @@ test("changing held keys, failed sends and control cancellation leave no queued 
 });
 
 const controllerBundle = await build({
-  stdin:{contents:'export * from "./src/remote/controller"; export { TerminalSession } from "./src/terminal/session";',resolveDir:process.cwd()}, bundle: true, write: false, format: "esm", platform: "node",
+  stdin:{contents:'export * from "./src/remote/controller"; export { TerminalSession } from "./src/terminal/session"; export { setupAgentAccess } from "./src/agent/desktop";',resolveDir:process.cwd()}, bundle: true, write: false, format: "esm", platform: "node",
   plugins: [{ name: "tauri-fixture", setup(plugin) {
     plugin.onResolve({ filter: /^@tauri-apps\// }, args => ({ path: args.path, namespace: "fixture" }));
     plugin.onResolve({filter:/^@xterm\//},args=>({path:args.path,namespace:"xterm-fixture"}));
@@ -251,8 +251,44 @@ const controllerBundle = await build({
     plugin.onLoad({ filter: /.*/, namespace: "fixture" }, () => ({ contents: 'export const invoke = (...args) => globalThis.remoteFixture.invoke(...args); export const listen = async () => () => {}; export const readText=async()=>""; export const writeText=async()=>{};', loader: "js" }));
   } }],
 });
-const { RemoteController,TerminalSession } = await import("data:text/javascript;base64," + Buffer.from(controllerBundle.outputFiles[0].contents).toString("base64"));
+const { RemoteController,TerminalSession,setupAgentAccess } = await import("data:text/javascript;base64," + Buffer.from(controllerBundle.outputFiles[0].contents).toString("base64"));
 
+test("remote status follows the selected tab immediately while sharing synchronization is pending",async context=>{
+  const previousDocument=globalThis.document,previousWindow=globalThis.window;
+  context.after(()=>{globalThis.document=previousDocument;globalThis.window=previousWindow;});
+  const attributes=new Map(),button={hidden:true,title:"",setAttribute:(key,value)=>attributes.set(key,value),removeAttribute:key=>attributes.delete(key)};
+  globalThis.document={getElementById:id=>{assert.equal(id,"status-remote");return button;}};
+  globalThis.window={setInterval:()=>1,dispatchEvent:()=>{}};
+  globalThis.localStorage={getItem:()=>null,setItem:()=>{}};
+  let completeSharing;
+  globalThis.remoteFixture={invoke:async command=>{
+    if(command==="agent_runtime_list")return new Promise(()=>{});
+    if(command==="agent_runtime_share")await new Promise(resolve=>{completeSharing=resolve;});
+  }};
+  const session=(id,title)=>({id,title,generation:1,isRunning:true,isRemoteShared:true,isRemoteControllable:false,isRemotePaused:false,
+    remoteInfo(){return{id:this.id,generation:this.generation,title:this.title};},setAgentRuntime(value){this.isAgentMode=Boolean(value);},
+    async setRemoteShared(value,input){this.isRemoteShared=value;this.isRemoteControllable=value&&input;}});
+  const agent=session(1,"Agent workspace"),shell=session(2,"普通终端");
+  const tabs={sessions:[agent,shell],active:agent,byId:id=>tabs.sessions.find(row=>row.id===id)};
+  const remote=new RemoteController(tabs),render=setupAgentAccess(tabs,remote);
+  assert.equal(button.hidden,true);
+  remote.status={enabled:true,port:18765,origins:[],sessions:[],clients:0};
+  const pending=remote.updateAgents([{runtimeId:"agent",tabId:1,generation:1,state:"idle",shared:false,allowControl:false}]);
+  assert.equal(button.hidden,false);
+  assert.ok(button.title.includes("Agent 接入：已接入")&&button.title.includes("当前会话：Agent workspace"));
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(typeof completeSharing,"function");
+  tabs.active=shell;render();
+  assert.ok(button.title.includes("当前会话：普通终端")&&button.title.includes("Agent 接入：未接入"));
+  assert.ok(!button.title.includes("Agent workspace"));
+  tabs.active=agent;agent.generation++;render();
+  assert.ok(button.title.includes("Agent 接入：未接入"),"old generation must not appear attached");
+  agent.generation--;tabs.active=undefined;render();
+  assert.ok(button.title.includes("当前没有终端会话"));
+  tabs.active=shell;completeSharing();await pending;
+  remote.status=null;render();
+  assert.equal(button.hidden,true);assert.equal(button.title,"");assert.equal(attributes.has("aria-label"),false);
+});
 test("an attached Agent terminal can share, accept remote control and release it without losing its binding",async()=>{
   const calls=[],visibility=[];
   globalThis.remoteFixture={invoke:async(...args)=>{calls.push(args);}};

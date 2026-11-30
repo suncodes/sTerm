@@ -66,7 +66,7 @@
 
 sTerm 保持一个对外网页入口；Agent 内部连接不向浏览器直接公开。Claude 需要稳定的本地 HTTP 桥接端点，Codex 受控 app-server 如需监听则仅绑定 loopback 并启用认证，这些属于内部通信端点，不是每个 Agent 各开一个对外网页服务。
 
-AgentHub 与远程网页开关分离：关闭网页访问仅撤销浏览器连接与分享能力，不终止原生 Agent，也不让 Claude Mod 的通信等待阻塞其运行。内部桥接生命周期由 sTerm 管理。
+新启动的 Agent 仅在远程网页与自动接入均开启时进入 AgentHub，否则使用原生 CLI。已接入实例的生命周期与远程网页开关分离：关闭网页访问仅撤销浏览器连接，不终止原生 Agent，也不让 Claude Mod 的通信等待阻塞其运行。已有 Shell 的临时启动入口每次重新判断开关；内部桥接生命周期由 sTerm 管理。
 
 Codex 首版采用可明确控制的后端绑定方式：由 sTerm 启动一个兼容的本地 app-server，允许多个 thread；原生 TUI 与 Rust Adapter 同连该后端。接入现有默认 daemon、Windows proxy/control socket 的自动发现放在后续，不作为首版前提。不得重启或停止用户已有且不属于本次启动的 daemon。
 

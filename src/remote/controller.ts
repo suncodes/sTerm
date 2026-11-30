@@ -54,8 +54,8 @@ export class RemoteController {
       session.setAgentRuntime(row?.runtimeId??null);
     }
     for(const id of this.agentSynced.keys())if(!rows.some(row=>row.runtimeId===id))this.agentSynced.delete(id);
-    await this.sync();
     if(changed)this.notify();
+    await this.sync();
   }
 
   policy(session: TerminalSession): RemotePolicy {

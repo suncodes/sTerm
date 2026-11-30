@@ -7,6 +7,19 @@ use tauri::{AppHandle, Manager};
 pub fn start(app: AppHandle) {
     let Some(root) = std::env::var_os("STERM_DEV_DATA_DIR").map(PathBuf::from) else { return };
     if !root.is_absolute() || std::env::var("STERM_DEV_PROBE").as_deref() != Ok("1") { return; }
+    if std::env::var("STERM_DEV_CAPTURE_TERMINAL").as_deref()==Ok("1") {
+        use base64::Engine;
+        use std::io::Write;
+        use tauri::Listener;
+        let output_root=root.clone();
+        app.listen("pty-output",move |event|{
+            let Ok(payload)=serde_json::from_str::<Value>(event.payload()) else{return};
+            let Some(tab)=payload["id"].as_u64() else{return};
+            let Some(encoded)=payload["data"].as_str() else{return};
+            let Ok(bytes)=base64::engine::general_purpose::STANDARD.decode(encoded) else{return};
+            if let Ok(mut file)=std::fs::OpenOptions::new().create(true).append(true).open(output_root.join(format!("probe-terminal-{tab}.ansi"))){let _=file.write_all(&bytes);}
+        });
+    }
     let inbox = root.join("probe-command.json");
     let outbox = root.join("probe-result.json");
     tauri::async_runtime::spawn(async move {
@@ -28,6 +41,11 @@ pub fn start(app: AppHandle) {
 async fn run(app: &AppHandle, command: &Value) -> Result<Value, String> {
     let state = app.state::<State>();
     match command["action"].as_str().unwrap_or_default() {
+        "shell" => {
+            let tab=command["tab"].as_u64().ok_or("tab")? as u32;
+            crate::pty_spawn(app.clone(),app.state::<crate::AppState>(),tab,2,command["shell"].as_str().unwrap_or("pwsh").into(),Some(command["cwd"].as_str().ok_or("cwd")?.into()),130,38).await?;
+            Ok(json!({"pid":app.state::<crate::AppState>().ptys.shell_pid(tab,2)}))
+        }
         "spawn" => {
             let tab = command["tab"].as_u64().ok_or("tab")? as u32;
             let cwd = command["cwd"].as_str().ok_or("cwd")?;

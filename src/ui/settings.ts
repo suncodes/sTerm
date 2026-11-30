@@ -350,7 +350,7 @@ export function openSettings(cb: SettingsCallbacks): void {
     accessRow.append(el("span","settings-label","自动接入终端中的 Claude / Codex"));
     const access=el("input","settings-switch");access.type="checkbox";access.disabled=true;
     access.setAttribute("aria-label","自动接入 Agent 会话");accessRow.append(access);page.append(accessRow);
-    page.append(el("p","settings-integration-description","在当前 sTerm 的终端输入 claude / codex 即可接入。仅影响新建终端，不写入 Shell profile 或 Agent 配置。普通命令与未支持的启动参数继续使用原生 CLI。"));
+    page.append(el("p","settings-integration-description","开启远程访问后，启动 Claude / Codex 时自动接入网页 Agent 模式。远程访问关闭或本开关关闭时使用原生 CLI；开关变化在下次启动 Agent 时生效，已运行会话继续使用。不开启远程时仍可使用原生状态识别与悬浮窗。"));
     void invoke<{enabled:boolean}>("agent_access_status").then(status=>{access.checked=status.enabled;access.disabled=false;}).catch(error=>{page.append(el("p","settings-error",String(error)));});
     access.onchange=async()=>{
       access.disabled=true;

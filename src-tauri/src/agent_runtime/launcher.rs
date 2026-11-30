@@ -121,7 +121,7 @@ pub async fn prepare_arguments(app: &AppHandle, state: &State, tab: u32, generat
             if is_new { client.call("thread/name/set", json!({"threadId":thread,"name":"sTerm Agent"})).await?; }
             client.bind(&runtime, &thread, &response).await?;
             Ok(Launch { runtime_id: runtime.clone(), program: program.to_string_lossy().into_owned(),
-                args: {let mut args=vec!["resume".into(), thread, "--remote".into(), endpoint, "--remote-auth-token-env".into(), env_name.clone()];args.extend(native_args);args},
+                args: {let mut args=vec!["resume".into(), thread, "--remote".into(), endpoint, "--remote-auth-token-env".into(), env_name.clone(), "-C".into(), cwd.into()];args.extend(native_args);args},
                 env: vec![(env_name, bearer)] })
         }
     }.await;
