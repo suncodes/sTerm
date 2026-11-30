@@ -8,7 +8,7 @@ import { blockedHtml, blockReview } from "./blocking";
 import { interactionHtml, readInteraction, tasksHtml, taskLabel } from "./interactions";
 import { questionnaireView, questionPage, syncQuestionnaire, showQuestion, unansweredQuestion, type QuestionnaireView } from "./questionnaire";
 import { runningStates, recordDuration, durationLabel, taskTimingHtml } from "./presentation";
-import type { AgentChange, AgentAction, AgentRoster, AgentSession, AgentInteraction, AgentPermission, AgentNotice } from "./types";
+import type { AgentChange, AgentAction, AgentRoster, AgentSession, AgentInteraction, AgentPermission, AgentNotice, AgentHistoryPage, AgentItem } from "./types";
 
 const byId = <T extends HTMLElement = HTMLElement>(id: string): T => document.getElementById(id) as T;
 const list=byId("agent-sessions"), messages=byId("agent-messages"), approvals=byId("agent-approvals"), conversation=byId("conversation");
@@ -16,6 +16,9 @@ const draft=byId<HTMLTextAreaElement>("agent-draft"), model=byId<HTMLSelectEleme
 const notice=byId("agent-notice"), connection=byId("agent-connection");
 const snapshots=new Map<string,AgentSession>(), drafts=new Map<string,string>();
 const timelineView=new TimelineView(messages);
+const historySize=60;
+type HistoryView={key:string;first:string|undefined;items:AgentItem[];live:AgentItem[];cursor?:string|null;loading:boolean;error:string};
+let historyView:HistoryView|undefined;
 let taskTimeline:{key:string;node:HTMLElement;view:TimelineView}|undefined;
 const pendingApprovals=new Set<string>(), submitting=new Set<string>(), queues=new Map<string,string[]>();
 type InteractionDraft={fields:{key:string;value:string;checked:boolean;selected?:boolean[]}[];questionnaire?:QuestionnaireView};
@@ -52,7 +55,7 @@ function saveDraft(id:string,text:string):void{if(!id)return;const key=draftKey(
 function restoreDraft(id:string):string{const key=draftKey(id);try{return drafts.get(key)??sessionStorage.getItem("sterm-agent-draft-"+key)??"";}catch{return drafts.get(key)??"";}}
 async function request<T>(path:string,body?:unknown):Promise<T>{
   const response=await fetch(path,{signal:AbortSignal.timeout(8000),method:"POST",headers:{"content-type":"application/json"},body:body===undefined?undefined:JSON.stringify(body),credentials:"same-origin",cache:"no-store"});
-  if(response.status===401){authenticated=false;connected=false;byId("agent-layout").hidden=true;closeSheet();void login.check();throw new Error("访问授权已失效，请重新登录");}
+  if(response.status===401){authenticated=false;connected=false;historyView=undefined;byId("agent-layout").hidden=true;closeSheet();void login.check();throw new Error("访问授权已失效，请重新登录");}
   if(!response.ok){
     const detail=await response.json().catch(()=>({})) as {message?:string};
     throw new Error(detail.message||(response.status===404?"会话已结束或停止分享":response.status===409?"操作未被接受，请核对会话状态与分享权限":"连接失败，请稍后重试"));
@@ -108,6 +111,7 @@ function syncControls():void{
   if(resume)resume.disabled=!write||blockPending||!review?.canContinue||!ack?.checked||!blocked.querySelector<HTMLDetailsElement>(".block-findings")?.open;
   if(sheetType==="end-confirm"&&!write)closeSheet();
   if(["models","policy","permission-confirm"].includes(sheetType)&&(!write||!row||!["idle","failed","interrupted"].includes(row.state)))closeSheet();
+  byId<HTMLButtonElement>("history-more").disabled=!connected||Boolean(historyView?.loading);
   scheduleInteractionLayout();
 }
 async function command(action:AgentAction,row=active()):Promise<void>{
@@ -146,7 +150,7 @@ function select(id:string):void{
   saveCardDraft();cardRequest="";cardKey="";
   const block=byId("blocked-card");block.hidden=true;block.replaceChildren();delete block.dataset.key;delete block.dataset.review;
   closeSheet();current=id;try{sessionStorage.setItem(storedSession,id);}catch{/* 使用内存选择。 */}
-  draft.value=restoreDraft(id);timelineView.clear();byId("history-status").hidden=true;taskTimeline=undefined;approvals.replaceChildren();approvals.dataset.key="";showNotice();closeSheet();
+  draft.value=restoreDraft(id);timelineView.clear();historyView=undefined;byId("history-status").hidden=true;taskTimeline=undefined;approvals.replaceChildren();approvals.dataset.key="";showNotice();closeSheet();
   renderRoster(roster);const row=active();if(row)render(row);
   else{byId("agent-title").textContent=id?"正在连接…":"等待分享会话";byId("agent-path").textContent="";byId("agent-state").textContent="";byId("share-access").textContent="";byId("agent-settings").hidden=true;byId("activity-bar").hidden=true;}
   syncControls();
@@ -161,6 +165,89 @@ function renderApprovals(row:AgentSession):void{
   if(approvals.dataset.key===key)return;approvals.dataset.key=key;
   approvals.innerHTML=row.approvals.map(a=>'<section class="approval-card agent-approval" data-request="'+esc(a.id)+'"><div class="approval-heading">'+icon("lock")+'需要你的审批<small>'+esc(a.title)+'</small></div><p>电脑端也可以处理本次操作。</p><pre class="approval-target">'+esc(a.detail)+'</pre><div class="approval-actions"><button class="details-link" data-approval-detail="'+esc(a.id)+'">查看详情</button>'+approvalButtons(a.id,!writable()||!row.capabilities.approvals)+'</div></section>').join("");
 }
+const historyKey=(row:AgentSession):string=>JSON.stringify([row.runtimeId,row.generation,row.sessionId]);
+const mainItems=(row:AgentSession):AgentItem[]=>row.items.filter(item=>!item.agentId);
+function currentHistory(row:AgentSession):HistoryView{
+  const key=historyKey(row);
+  if(historyView?.key!==key){
+    historyView={key,first:undefined,items:[],live:[],loading:false,error:""};
+  }
+  return historyView;
+}
+function renderHistory(row:AgentSession):void{
+  const view=currentHistory(row),live=mainItems(row);
+  if(view.first===undefined)view.first=live.slice(-historySize)[0]?.id;
+  let start=live.findIndex(item=>item.id===view.first);
+  if(start<0&&live.length){
+    const overlap=view.live.findIndex(item=>item.id===live[0].id);
+    if(overlap>0)view.items.push(...view.live.slice(0,overlap));
+    view.first=live[0].id;
+    start=0;
+  }
+  start=Math.max(0,start);
+  view.live=live.slice(start);
+  const liveIds=new Set(live.map(item=>item.id));
+  const items=[...view.items.filter(item=>!liveIds.has(item.id)),...view.live];
+  timelineView.render(row,conversationItems({...row,items}));
+  const limited=row.metadata?.history as {hasMore?:boolean;loaded?:number}|undefined;
+  const available=row.historyAvailable && row.state!=="connecting";
+  const more=start>0||Boolean(available&&(view.cursor!==undefined?view.cursor:row.agent==="claude"||limited?.hasMore));
+  const button=byId<HTMLButtonElement>("history-more"),status=byId("history-status");
+  button.hidden=!(more||view.loading||view.error);
+  button.textContent=view.loading?"加载中…":view.error?"重试加载":"加载更早消息";
+  byId("history-message").textContent=view.error||(!available&&limited?.hasMore?"当前显示最近 "+(limited.loaded??live.length)+" 条记录":"");
+  status.hidden=button.hidden&&!byId("history-message").textContent;
+  if(connected&&available&&row.agent==="claude"&&view.cursor===undefined&&!view.error&&!view.loading&&live.length<historySize){
+    void loadHistory(row,true);
+  }
+}
+function keepReading():()=>void{
+  const top=conversation.getBoundingClientRect().top;
+  const anchor=[...messages.querySelectorAll<HTMLElement>(".agent-item, .command-group")].find(node=>node.offsetHeight>0&&node.getBoundingClientRect().bottom>top);
+  const offset=anchor?.getBoundingClientRect().top;
+  const scroll=conversation.scrollTop,height=conversation.scrollHeight;
+  return ()=>{
+    if(anchor?.isConnected&&anchor.offsetHeight>0&&offset!==undefined)conversation.scrollTop+=anchor.getBoundingClientRect().top-offset;
+    else conversation.scrollTop=scroll+conversation.scrollHeight-height;
+  };
+}
+async function loadHistory(row=active(),initial=false):Promise<void>{
+  if(!row||!connected||row.runtimeId!==current)return;
+  const view=currentHistory(row);
+  if(view.loading)return;
+  const live=mainItems(row), start=live.findIndex(item=>item.id===view.first);
+  if(start>0){
+    const restore=keepReading();
+    view.first=live[Math.max(0,start-historySize)].id;
+    renderHistory(row);restore();return;
+  }
+  if(!row.historyAvailable||view.cursor===null||row.state==="connecting")return;
+  view.loading=true;view.error="";
+  const params=new URLSearchParams({sessionId:row.sessionId,generation:String(row.generation)});
+  if(initial)params.set("limit",String(historySize-live.length));
+  if(view.cursor)params.set("cursor",view.cursor);
+  else if(live[0])params.set("before",live[0].id);
+  if(!initial)renderHistory(row);
+  const currentView=():AgentSession|undefined=>{
+    const latest=active();
+    return authenticated&&historyView===view&&latest&&historyKey(latest)===view.key?latest:undefined;
+  };
+  try{
+    const page=await request<AgentHistoryPage>("/api/agents/"+encodeURIComponent(row.runtimeId)+"/history?"+params);
+    const latest=currentView();if(!latest)return;
+    const restore=initial?undefined:keepReading();
+    view.loading=false;view.cursor=page.nextCursor;
+    view.items=[...new Map([...page.items,...view.items].map(item=>[item.id,item])).values()];
+    renderHistory(latest);syncControls();
+    if(restore)restore();else conversation.scrollTop=conversation.scrollHeight;
+  }catch(error){
+    const latest=currentView();if(!latest)return;
+    view.loading=false;view.error=error instanceof Error?error.message:String(error);
+    renderHistory(latest);syncControls();
+  }
+}
+byId("history-more").onclick=()=>void loadHistory();
+
 function render(row:AgentSession):void{
   if(row.runtimeId!==current)return;
   const atBottom=conversation.scrollHeight-conversation.scrollTop-conversation.clientHeight<70;
@@ -171,9 +258,7 @@ function render(row:AgentSession):void{
   byId("settings-current-state").textContent=labels[row.state]??row.state;
   const options=[...new Set([row.model,...row.models])].filter(Boolean);
   if(model.dataset.key!==options.join("|")){model.replaceChildren(...options.map(value=>new Option(value,value)));model.dataset.key=options.join("|");}model.value=row.model;
-  timelineView.render(row,conversationItems(row).filter(item=>!item.agentId));
-  const history=row.metadata?.history as {hasMore?:boolean;loaded?:number}|undefined;
-  byId("history-status").hidden=!history?.hasMore;byId("history-status").textContent=history?.hasMore?"当前显示最近 "+(history.loaded??row.items.filter(item=>!item.agentId).length)+" 条记录；更早历史保留在原生 Agent 中。":"";
+  renderHistory(row);
   renderApprovals(row);renderInteractions(row);renderBlocked(row);
   byId("activity-bar").hidden=false;byId("activity-dot").dataset.state=row.state;
   if(row.state==="idle"||row.state==="exited")queues.delete(row.runtimeId);

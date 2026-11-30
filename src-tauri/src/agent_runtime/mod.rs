@@ -4,6 +4,8 @@ mod interactions;
 mod presentation;
 pub(crate) mod hub;
 mod bridge;
+mod claude_history;
+mod history;
 pub(crate) mod shell;
 mod codex;
 mod codex_proxy;

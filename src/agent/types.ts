@@ -22,7 +22,9 @@ export interface AgentSession {
   permissions: { current?: { profile: string; approvalPolicy: string; reviewer: string }; options?: AgentPermission[] };
   queuedInputs: { id: string; text: string }[]; activity: { kind?: string; message?: string; details?: AgentBlockDetails | null; turnId?: string; reviewId?: string | null; continuationStatus?: string };
   turns?: AgentTurn[]; notices?: AgentNotice[]; metadata?: Record<string, unknown>; clockMs?: number;
+  historyAvailable?: boolean;
 }
+export interface AgentHistoryPage { items: AgentItem[]; nextCursor: string | null }
 export interface AgentRoster { revision: number; sessions: AgentSession[] }
 export type AgentAction = { action: "sendText"; text: string } | { action: "stopTurn"; turnId: string } |
   { action: "setModel"; model: string } | { action: "setPolicy"; sandbox: string; approvalPolicy: string } | { action: "enterPlan" } |

@@ -37,7 +37,8 @@ async fn event(State(hub): State<SharedHub>, Path(id): Path<String>, ConnectInfo
     if !allowed(&hub, &id, &headers, peer) { return Err(StatusCode::UNAUTHORIZED); }
     if batch.events.len() > 256 { return Err(StatusCode::PAYLOAD_TOO_LARGE); }
     let events: Result<Vec<Event>, _> = batch.events.into_iter().map(serde_json::from_value).collect();
-    hub.apply_bridge(&id, &batch.session_id, batch.previous_session_id.as_deref(), events.map_err(|_| StatusCode::BAD_REQUEST)?).map_err(|_| StatusCode::CONFLICT)?;
+    let transcript = batch.transcript_path.and_then(|path| super::claude_history::Transcript::new(&batch.session_id, path));
+    hub.apply_transcript(&id, &batch.session_id, batch.previous_session_id.as_deref(), events.map_err(|_| StatusCode::BAD_REQUEST)?, transcript).map_err(|_| StatusCode::CONFLICT)?;
     Ok(Json(json!({ "ok": true })))
 }
 

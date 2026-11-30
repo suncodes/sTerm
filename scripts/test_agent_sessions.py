@@ -77,3 +77,25 @@ def verify_sessions(browser,drive,root,prompt,native,settled,rows):
   assert snapshot(peer["runtimeId"])["sessionId"]==peer_before["sessionId"]
   assert not any(marker in item.get("text","") for item in snapshot(peer["runtimeId"])["items"])
   print("PASS "+agent+" native /resume restores history before web input and keeps the other terminal isolated",flush=True)
+
+  if agent=="codex":
+   tab=904
+   drive({"action":"shell","tab":tab,"cwd":str(root/"workspace")})
+   time.sleep(1.8);native(tab,"codex resume")
+   picker=wait(lambda:next((entry for entry in drive({"action":"list"})["sessions"] if entry["tabId"]==tab),None))
+   runtime=picker["runtimeId"]
+   wait(lambda:"Resume a previous session" in screen(tab))
+   assert snapshot(runtime)["sessionId"]=="" and snapshot(runtime)["state"]=="connecting"
+   drive({"action":"share","runtimeId":runtime,"shared":True,"control":True})
+   browser.until('Boolean(document.querySelector(\'[data-runtime="'+runtime+'"]\'))')
+   browser.evaluate('document.querySelector(\'[data-runtime="'+runtime+'"]\').click();true')
+   browser.until('document.querySelector("#agent-draft").disabled')
+   drive({"action":"write","tab":tab,"data":"WEB_NEW_CODEX"});time.sleep(.7)
+   drive({"action":"write","tab":tab,"data":"\r"})
+   wait(lambda:snapshot(runtime)["sessionId"]==changed and snapshot(runtime)["state"]=="idle",40)
+   browser.until('document.querySelector("#agent-messages").textContent.includes("WEB_NEW_CODEX")')
+   prompt("WEB_PICKER_INPUT")
+   browser.until('document.querySelector("#agent-messages").textContent.includes("WEB_PICKER_INPUT")')
+   wait(lambda:"WEB_PICKER_INPUT" in screen(tab))
+   drive({"action":"close","tab":tab})
+   print("PASS direct codex resume binds only after selection and sends Chrome input to the restored TUI",flush=True)

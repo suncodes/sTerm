@@ -1,6 +1,7 @@
 // 由 sTerm 注入本次运行的 CONFIG；只使用当前 Claude 安装版公开 Mod API。
 let sessionId = "", sequence = 0, model = "", headers;
 let sessionRevision = 0, previousSessionId = "", synchronizing;
+let transcriptPath = "";
 let sessionActive = false, timersStarted = false, polling = false, flushing = false, needsSnapshot = true;
 let queue = [];
 let currentActivity = {};
@@ -15,6 +16,7 @@ const historyBusy = new Set();
 const boundedData = value => JSON.stringify(value ?? {}).length > 60000 ? {truncated:true} : value;
 function replaceSession(native) {
   previousSessionId = sessionId; sessionId = native; sessionRevision++; sessionActive = true;
+  transcriptPath = "";
   queue = []; currentActivity = {}; needsSnapshot = true;
   loops.clear(); requests.clear(); toolCalls.clear(); transcripts.clear(); turnRecords.clear(); backgroundTasks.clear(); taskInfo.clear(); historyBusy.clear(); nativeNotifications.clear();
 }
@@ -37,8 +39,8 @@ async function synchronize($) {
 const toolInput = event => event.tool_input ?? Object.fromEntries(Object.entries(event).filter(([key])=>!["tool","tool_use_id","agentId","requestMeta","consent"].includes(key)));
 const timeline = agentId => { const key=agentId||""; if(!transcripts.has(key))transcripts.set(key,[]); return transcripts.get(key); };
 function putItem(item) {
-  item={...item,data:boundedData(item.data)};
   const rows=timeline(item.agentId),index=rows.findIndex(row=>row.id===item.id);
+  item={...item,data:{...boundedData(item.data),observedAt:rows[index]?.data?.observedAt||new Date().toISOString()}};
   if(index<0)rows.push(item);else rows[index]={...rows[index],...item,data:{...rows[index].data,...item.data}};
   let size=rows.reduce((total,row)=>total+JSON.stringify(row).length,0);
   while(rows.length>500||size>200000){size-=JSON.stringify(rows.shift()).length;}
@@ -88,7 +90,7 @@ async function flush($) {
   while(queue.length&&batch.length<128){const size=JSON.stringify(queue[0]).length;if(batch.length&&length+size>240000)break;length+=size;batch.push(queue.shift());}
   try {
     const response = await $.http.fetch(CONFIG.url + "/event", {
-      method: "POST", headers, body: JSON.stringify({ sessionId: native, previousSessionId: previous, events: batch }), timeoutMs: 1500,
+      method: "POST", headers, body: JSON.stringify({ sessionId: native, previousSessionId: previous, transcriptPath: transcriptPath || undefined, events: batch }), timeoutMs: 1500,
     });
     if (response.status >= 400) {
       if (response.status===409 && revision===sessionRevision) {
@@ -110,7 +112,7 @@ async function history($, agentId = "") {
   historyBusy.add(agentId);
   const revision = sessionRevision;
   try {
-    if(transcripts.has(agentId)) {
+    if(transcripts.has(agentId)||!agentId&&transcriptPath) {
       emit(agentId?{type:"taskItems",agentId,items:timeline(agentId)}:{type:"items",items:timeline(agentId)});
       if(!agentId)needsSnapshot=false;return;
     }
@@ -305,7 +307,16 @@ export function register(on) {
     emit({ type: "state", state: "offline", turnId: "" }); void flush($); return next(event);
   });
   on("classic.SessionStart", async ($,event,next) => {
-    await synchronize($);await flush($);return next(event);
+    await synchronize($);
+    const path = event.transcript_path;
+    if ((!event.session_id || event.session_id === sessionId) && typeof path === "string"
+        && path.replace(/\\/g,"/").endsWith("/"+sessionId+".jsonl") && path !== transcriptPath) {
+      transcriptPath = path;
+      transcripts.set("", timeline("").filter(item => item.data?.observedAt));
+      await history($);
+    }
+    await flush($);
+    return next(event);
   });
   on("turn.start", async ($, event, next) => {
     const agentId = event.agentId || "", streamId = (agentId ? agentId + ":" : "") + "live-" + (++sequence);
@@ -368,7 +379,7 @@ export function register(on) {
     return result;
   });
   on("prompt.submit",async($,event,next)=>{await synchronize($);if(event.origin?.kind==="task-notification"&&taskNotification(event.text)){nativeNotifications.add(event.text);if(nativeNotifications.size>64)nativeNotifications.delete(nativeNotifications.values().next().value);}return next(event);});
-  on("classic.UserPromptSubmit", async ($, event, next) => { await synchronize($);emit({ type: "settings", model: null, policy: event.permission_mode || "" });const notification=nativeNotifications.delete(event.prompt)||event.source==="system"&&taskNotification(event.prompt);if(event.prompt&&!notification)putItem({id:"user-"+(++sequence),kind:event.source==="system"?"activity":"user",title:event.source==="system"?"系统通知":"",text:clipped(event.prompt),status:"completed",turnId:"",agentId:"",data:{}});return next(event); });
+  on("classic.UserPromptSubmit", async ($, event, next) => { await synchronize($);emit({ type: "settings", model: null, policy: event.permission_mode || "" });const notification=nativeNotifications.delete(event.prompt)||event.source==="system"&&taskNotification(event.prompt);if(event.prompt&&!notification)putItem({id:"user-"+(++sequence),kind:event.source==="system"?"activity":"user",title:event.source==="system"?"系统通知":"",text:clipped(event.prompt),status:"completed",turnId:"",agentId:"",data:{promptId:event.prompt_id}});return next(event); });
   on("classic.PostModelSwitch", async ($, event, next) => { model = event.to_model; emit({ type: "settings", model, policy: null }); return next(event); });
   on("agent.spawn", async ($, event, next) => { const result = await next(event); await agents($); return result; });
   on("tool.call", async ($, event, next) => {

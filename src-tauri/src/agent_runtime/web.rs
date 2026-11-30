@@ -1,5 +1,5 @@
 //! 浏览器 Agent 通道复用远程访问鉴权，不暴露本机桥接凭据。
-use super::{protocol::Command, State as AgentState};
+use super::{history::{Page, PAGE_SIZE}, protocol::Command, State as AgentState};
 use axum::{extract::{Path, Query, State}, http::{HeaderMap, StatusCode}, response::{IntoResponse, Response}, routing::{get, post}, Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -24,6 +24,31 @@ async fn snapshot(State(hub): State<Arc<RemoteHub>>, headers: HeaderMap, Path(id
     check(&hub, &headers)?;
     let agent = hub.agent_hub().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     Ok(Json(agent.update(&id, cursor.seq).map_err(|_| StatusCode::NOT_FOUND)?))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoryQuery { generation: u32, session_id: String, before: Option<String>, cursor: Option<String>, limit: Option<usize> }
+
+async fn history(
+    State(hub): State<Arc<RemoteHub>>, headers: HeaderMap, Path(id): Path<String>, Query(query): Query<HistoryQuery>,
+) -> Result<([(axum::http::HeaderName, &'static str); 1], Json<Page>), (StatusCode, Json<Value>)> {
+    let unavailable = || (StatusCode::NOT_FOUND, Json(json!({"message":"分享或原生会话已变化"})));
+    check(&hub, &headers).map_err(|status| (status, Json(json!({"message":"请重新登录"}))))?;
+    let agent = hub.agent_hub().ok_or_else(unavailable)?;
+    let access = || agent.history_access(&id, query.generation, &query.session_id)
+        .ok().flatten().ok_or_else(unavailable);
+    let history = access()?;
+    let key = history.key;
+    let before = query.before.as_deref().and_then(|id_before| {
+        agent.snapshot(&id, true).ok()?.items.into_iter().find(|item| item.agent_id.is_empty() && item.id == id_before)
+    });
+    let limit = query.limit.unwrap_or(PAGE_SIZE).clamp(1, PAGE_SIZE);
+    let page = history.page(&query.session_id, before, query.cursor.as_deref(), limit).await;
+    check(&hub, &headers).map_err(|status| (status, Json(json!({"message":"请重新登录"}))))?;
+    if access()?.key != key { return Err(unavailable()); }
+    let page = page.map_err(|message| (StatusCode::CONFLICT, Json(json!({"message":message}))))?;
+    Ok(([(axum::http::header::CACHE_CONTROL, "no-store")], Json(page)))
 }
 
 #[derive(Deserialize)]
@@ -94,6 +119,7 @@ async fn end(State(hub):State<Arc<RemoteHub>>,headers:HeaderMap,Path(id):Path<St
 }
 pub fn routes() -> Router<Arc<RemoteHub>> {
     Router::new().route("/api/agents/{id}/end",post(end)).route("/api/agents", get(list).post(list)).route("/api/agents/command", post(command))
+        .route("/api/agents/{id}/history",post(history))
         .route("/api/agents/{id}/media",get(media))
         .route("/api/agents/{id}/tasks/{task}/output",get(task_output).post(task_output))
         .route("/api/agents/{id}", get(snapshot).post(snapshot)).route("/api/agents/{runtime}/commands/{command}", get(receipt).post(receipt))

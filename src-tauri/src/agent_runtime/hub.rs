@@ -1,7 +1,7 @@
 //! 本机运行实例注册、有限快照与命令回执；不接触终端输入缓冲。
-use super::protocol::*;
+use super::{claude_history::Transcript, codex::Client, history::{Access, Source}, protocol::*};
 use serde_json::{json, Value};
-use std::{collections::{HashMap, VecDeque}, sync::{Arc, Mutex}, time::{Duration, Instant}};
+use std::{collections::{HashMap, VecDeque}, sync::{Arc, Mutex, Weak}, time::{Duration, Instant}};
 use tokio::sync::Notify;
 
 const MAX_ITEMS: usize = 800;
@@ -19,6 +19,8 @@ pub struct Record {
     commands: HashMap<String, (Command, Receipt, bool)>,
     order: VecDeque<String>,
     changes: VecDeque<Change>,
+    history: Option<Source>,
+    history_key: uuid::Uuid,
 }
 
 #[derive(Default)]
@@ -27,7 +29,7 @@ struct Inner { records: HashMap<String, Record>, revision: u64 }
 #[derive(Default)]
 pub struct Hub { inner: Mutex<Inner>, pub changed: Notify }
 
-fn clipped(text: &str, limit: usize) -> String {
+pub(super) fn clipped(text: &str, limit: usize) -> String {
     if text.len() <= limit { return text.into(); }
     let suffix = "\n…内容已截断";
     let mut end = limit.saturating_sub(suffix.len());
@@ -84,11 +86,12 @@ impl Hub {
             turn_id: String::new(), seq: 0, settings_revision: 0, shared: false, allow_control: false,
             capabilities: Capabilities::default(), items: Vec::new(), approvals: Vec::new(), error: None,
             interactions:Vec::new(), tasks:Vec::new(), permissions:json!({}), queued_inputs:Vec::new(), activity:json!({}),
-            turns:Vec::new(), notices:Vec::new(), metadata:json!({}), clock_ms:super::presentation::now_ms(),
+            turns:Vec::new(), notices:Vec::new(), metadata:json!({}), clock_ms:super::presentation::now_ms(), history_available:false,
         };
         let mut inner = self.inner.lock().unwrap();
         inner.records.insert(id.clone(), Record { session, suspended: false, token: token.clone(), last_seen: Instant::now(),
-            pending: VecDeque::new(), commands: HashMap::new(), order: VecDeque::new(), changes: VecDeque::new() });
+            pending: VecDeque::new(), commands: HashMap::new(), order: VecDeque::new(), changes: VecDeque::new(),
+            history: None, history_key: uuid::Uuid::new_v4() });
         inner.revision += 1;
         drop(inner); self.changed.notify_waiters();
         (id, token)
@@ -115,10 +118,32 @@ impl Hub {
         Ok(session)
     }
 
+    pub(super) fn set_codex_history(&self, id: &str, client: Weak<Client>) {
+        if let Some(record) = self.inner.lock().unwrap().records.get_mut(id) {
+            record.history = Some(Source::Codex(client));
+            record.session.history_available = true;
+            record.session.seq += 1;
+            record.changes.clear();
+        }
+    }
+
+    pub(super) fn history_access(&self, id: &str, generation: u32, session_id: &str) -> Result<Option<Access>, String> {
+        let inner = self.inner.lock().unwrap();
+        let record = inner.records.get(id).ok_or("会话已结束")?;
+        if !record.session.shared || record.session.generation != generation || record.session.session_id != session_id {
+            return Err("分享或原生会话已变化".into());
+        }
+        if record.suspended || session_id.is_empty() {
+            return Err("原生会话正在切换".into());
+        }
+        Ok(record.history.clone().map(|source| Access { source, key: record.history_key }))
+    }
+
     pub fn share(&self, id: &str, generation: u32, shared: bool, control: bool) -> Result<(), String> {
         let mut inner = self.inner.lock().unwrap();
         let record = inner.records.get_mut(id).ok_or("会话已结束")?;
         if record.session.generation != generation { return Err("会话已替换".into()); }
+        if record.session.shared != shared { record.history_key = uuid::Uuid::new_v4(); }
         record.session.shared = shared;
         record.session.allow_control = shared && control;
         if !record.session.allow_control {
@@ -250,14 +275,19 @@ impl Hub {
     }
 
     pub fn apply(&self, id: &str, session_id: &str, events: Vec<Event>) -> Result<(), String> {
-        self.apply_checked(id,session_id,None,events)
+        self.apply_checked(id,session_id,None,events,None)
     }
 
-    pub fn apply_bridge(&self, id: &str, session_id: &str, previous: Option<&str>, events: Vec<Event>) -> Result<(),String> {
-        self.apply_checked(id,session_id,Some(previous.unwrap_or(session_id)),events)
+    #[cfg(test)]
+    fn apply_bridge(&self, id: &str, session_id: &str, previous: Option<&str>, events: Vec<Event>) -> Result<(),String> {
+        self.apply_transcript(id,session_id,previous,events,None)
     }
 
-    fn apply_checked(&self, id: &str, session_id: &str, previous: Option<&str>, events: Vec<Event>) -> Result<(),String> {
+    pub(super) fn apply_transcript(&self, id: &str, session_id: &str, previous: Option<&str>, events: Vec<Event>, transcript: Option<Transcript>) -> Result<(),String> {
+        self.apply_checked(id,session_id,Some(previous.unwrap_or(session_id)),events,transcript)
+    }
+
+    fn apply_checked(&self, id: &str, session_id: &str, previous: Option<&str>, events: Vec<Event>, transcript: Option<Transcript>) -> Result<(),String> {
         let mut inner = self.inner.lock().unwrap();
         let record = inner.records.get_mut(id).ok_or("会话已结束")?;
         if record.session.state=="exited"{return Err("Agent 已结束，拒绝迟到事件".into())}
@@ -288,9 +318,25 @@ impl Hub {
             if serde_json::to_vec(value).map_or(true,|v|v.len()>limit){return Err("Agent 事件过长".into())}
         }
         if changed_session {
+            record.history_key = uuid::Uuid::new_v4();
+            if record.session.agent == "claude" {
+                record.history = None;
+                record.session.history_available = false;
+            }
             Self::cancel_pending(record, "原生会话已切换");
             for (_,receipt,_) in record.commands.values_mut() { if receipt.status=="dispatching" { receipt.status="rejected".into(); receipt.message=Some("原生会话已切换，请核对原生执行结果".into()); } }
             record.changes.clear();
+        }
+        let mut history_changed = false;
+        if record.session.agent == "claude" && (changed_session || record.session.session_id == session_id) {
+            if let Some(transcript) = transcript {
+                if !matches!(&record.history, Some(Source::Claude(current)) if current.path == transcript.path) {
+                    record.history = Some(Source::Claude(Arc::new(transcript)));
+                    record.history_key = uuid::Uuid::new_v4();
+                    record.session.history_available = true;
+                    history_changed = true;
+                }
+            }
         }
         let changes = events.clone();
         for event in events {
@@ -390,7 +436,7 @@ impl Hub {
         let clipped = trim(&mut record.session) || record.session.items.iter().any(|item| item.text.len() >= MAX_TEXT);
         record.session.seq += 1;
         record.session.clock_ms = super::presentation::now_ms();
-        if clipped || changes.iter().any(|event| matches!(event, Event::Items { .. } | Event::TaskItems { .. } | Event::Ready { .. } | Event::Approval { .. } | Event::Error { .. } | Event::Resolved { .. } | Event::Result { .. })) {
+        if history_changed || clipped || changes.iter().any(|event| matches!(event, Event::Items { .. } | Event::TaskItems { .. } | Event::Ready { .. } | Event::Approval { .. } | Event::Error { .. } | Event::Resolved { .. } | Event::Result { .. })) {
             record.changes.clear();
         } else {
             record.changes.push_back(Change { seq: record.session.seq, events: changes });

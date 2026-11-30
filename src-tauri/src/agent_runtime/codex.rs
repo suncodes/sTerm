@@ -156,9 +156,25 @@ impl Client {
     }
 
     pub async fn bind(self: &Arc<Self>, runtime: &str, thread: &str, response: &Value) -> Result<(), String> {
-        self.gates.lock().unwrap().insert(runtime.into(),Arc::new(tokio::sync::Mutex::new(())));
-        self.bindings.lock().unwrap().insert(thread.into(), (runtime.into(), thread.into()));
-        self.hydrate(runtime, thread, response).await?;
+        let gate = self.gate(runtime); let _guard = gate.lock().await;
+        {
+            let mut bindings = self.bindings.lock().unwrap();
+            if bindings.get(thread).is_some_and(|(owner, _)| owner != runtime) {
+                return Err("此会话已在其他终端运行".into());
+            }
+            bindings.insert(thread.into(), (runtime.into(), thread.into()));
+        }
+        if let Err(error) = self.hydrate(runtime, thread, response).await {
+            self.forget(thread);
+            self.gates.lock().unwrap().remove(runtime);
+            return Err(error);
+        }
+        self.watch_runtime(runtime);
+        Ok(())
+    }
+
+    pub fn watch_runtime(self: &Arc<Self>, runtime: &str) {
+        self.hub.set_codex_history(runtime, Arc::downgrade(self));
         let client = self.clone(); let runtime = runtime.to_string();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(150));
@@ -193,7 +209,6 @@ impl Client {
             }
             client.gates.lock().unwrap().remove(&runtime);
         });
-        Ok(())
     }
 
     fn gate(&self, runtime: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -375,6 +390,28 @@ impl Client {
         }
         Err("原生 Agent 尚未确认设置变化，请核对终端".into())
     }
+    pub(super) async fn history_page(&self, thread: &str, before: Option<&str>, cursor: Option<&str>, limit: usize) -> Result<(Vec<Item>, Option<String>), String> {
+        let mut native_cursor = cursor.map(str::to_owned);
+        let mut latest = None;
+        for _ in 0..16 {
+            let history = self.call("thread/items/list", json!({
+                "threadId":thread, "limit":limit, "sortDirection":"desc", "cursor":native_cursor
+            })).await.map_err(|_| "Codex 暂时无法读取历史记录")?;
+            let data = history["data"].as_array().ok_or("Codex 历史格式无法读取")?;
+            let next = history["nextCursor"].as_str().filter(|next| Some(*next) != native_cursor.as_deref()).map(str::to_owned);
+            let start = if cursor.is_some() || before.is_none() { Some(0) } else {
+                data.iter().position(|entry| entry["item"]["id"].as_str() == before).map(|index| index + 1)
+            };
+            if let Some(start) = start {
+                return Ok((map_history(&data[start..]), next));
+            }
+            if latest.is_none() { latest = Some((map_history(data), next.clone())); }
+            let Some(next) = next else { break };
+            native_cursor = Some(next);
+        }
+        Ok(latest.unwrap_or_default())
+    }
+
     async fn refresh(&self, runtime: &str, thread: &str) {
         let before = self.hub.snapshot(runtime,false).map(|session|session.items).unwrap_or_default();
         let mut entries = Vec::new(); let mut cursor = Value::Null;
@@ -391,8 +428,7 @@ impl Client {
         let has_more = !cursor.is_null();
         entries.truncate(800);
         {
-            let mut rows: Vec<_> = entries.iter().filter_map(|entry| item(&entry["item"], entry["turnId"].as_str().unwrap_or_default())).collect();
-            rows.reverse();
+            let mut rows = map_history(&entries);
             if let Ok(session) = self.hub.snapshot(runtime,false) {
                 if session.session_id != thread { return; }
                 for current in session.items.into_iter().filter(|item|item.agent_id.is_empty()) {
@@ -722,11 +758,44 @@ impl Client {
     }
 }
 
+fn map_history(entries: &[Value]) -> Vec<Item> {
+    entries.iter().rev().filter_map(|entry| item(&entry["item"], entry["turnId"].as_str().unwrap_or_default())).collect()
+}
+
 
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn history_page_uses_an_exclusive_anchor_and_continues_the_native_cursor() {
+        let (client, mut outgoing, _) = fixture();
+        let worker = {
+            let client = client.clone();
+            tokio::spawn(async move {
+                let (rows, cursor) = client.history_page("root", Some("second"), None, 60).await.unwrap();
+                assert_eq!(rows.iter().map(|item|item.id.as_str()).collect::<Vec<_>>(), ["first"]);
+                assert_eq!(cursor.as_deref(), Some("native-page-2"));
+                client.history_page("root", None, cursor.as_deref(), 60).await.unwrap()
+            })
+        };
+        for (cursor, ids, next) in [
+            (Value::Null, vec!["third", "second", "first"], json!("native-page-2")),
+            (json!("native-page-2"), vec!["older"], Value::Null)
+        ] {
+            let request = outgoing.recv().await.unwrap();
+            assert_eq!(request["method"], "thread/items/list");
+            assert_eq!(request["params"]["cursor"], cursor);
+            assert_eq!(request["params"]["threadId"], "root");
+            let data = ids.iter().map(|id|json!({"item":{"id":id,"type":"agentMessage"}})).collect::<Vec<_>>();
+            client.waiters.lock().unwrap().remove(&request["id"].as_u64().unwrap()).unwrap()
+                .send(Ok(json!({"data":data,"nextCursor":next}))).unwrap();
+        }
+        let (older, cursor) = worker.await.unwrap();
+        assert_eq!(older[0].id, "older");
+        assert!(cursor.is_none());
+    }
+
     #[tokio::test]
     async fn history_follows_cursors_retains_latest_records_and_surfaces_failures() {
         let(client,mut rx,runtime)=fixture();

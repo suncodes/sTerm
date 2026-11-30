@@ -57,14 +57,18 @@ fn failure(error:impl ToString)->(StatusCode,Json<Value>){(StatusCode::CONFLICT,
 fn authorized(app:&AppHandle,id:&str,headers:&HeaderMap,peer:SocketAddr)->Result<Binding,(StatusCode,Json<Value>)>{authorize(app,id,headers,peer).map_err(|status|(status,Json(json!({"message":"Shell 接入凭据已失效"}))))}
 
 #[derive(Default,Debug)]
-struct Options { resume:Option<String>,cwd:String,settings:Value,tui:Vec<String> }
+struct Options { resume:Option<String>,resume_picker:bool,cwd:String,settings:Value,tui:Vec<String> }
 fn codex_options(args:&[String],cwd:&str)->Option<Options>{
     if args.first().is_some_and(|s|["exec","review","login","logout","mcp","mcp-server","app-server","app","completion","debug","apply","fork","cloud","features","help"].contains(&s.as_str())){return None}
     let mut result=Options{cwd:cwd.into(),settings:json!({}),..Default::default()};
     let mut index=0;
     if args.first().is_some_and(|s|s=="resume"){
-        if args.len()<2||args[1].starts_with('-'){return None}
-        result.resume=Some(args[1].clone());index=2;
+        index=1;
+        if let Some(id)=args.get(index).filter(|id|!id.starts_with('-')) {
+            result.resume=Some(id.clone());index+=1;
+        } else {
+            result.resume_picker=true;
+        }
     }
     while index<args.len(){
         let value=&args[index];
@@ -80,6 +84,7 @@ fn codex_options(args:&[String],cwd:&str)->Option<Options>{
                 index+=2;
             }
             "--no-alt-screen"=>{result.tui.push(value.clone());index+=1;}
+            "--last"|"--all"|"--include-non-interactive" if result.resume_picker=>{result.tui.push(value.clone());index+=1;}
             _ if !value.starts_with('-')&&result.resume.is_none()&&index==args.len()-1&&index==0=>{
                 result.tui.push(value.clone());index+=1;
             }
@@ -118,7 +123,7 @@ async fn launch(AxumState(app):AxumState<AppHandle>,Path(id):Path<String>,Connec
     options.cwd=std::path::absolute(&options.cwd).map_err(failure)?.to_string_lossy().into_owned();
     state.hub.retire(binding.tab,binding.generation);
     if !PathBuf::from(&options.cwd).is_dir(){return Err(failure("工作目录不存在"))}
-    let launch=match launcher::prepare_arguments(&app,&state,binding.tab,binding.generation,&request.agent,&options.cwd,options.resume,options.settings,options.tui).await{
+    let launch=match launcher::prepare_arguments(&app,&state,binding.tab,binding.generation,&request.agent,&options.cwd,options.resume,options.resume_picker,options.settings,options.tui).await{
         Ok(launch)=>launch,
         Err(message)=>return Ok(Json(json!({"passthrough":true,"program":program,"message":format!("Agent 网页接入未启用，继续使用原生 CLI：{message}")}))),
     };
@@ -186,7 +191,11 @@ mod tests{
         let options=codex_options(&args,"D:/old").unwrap();
         assert_eq!(options.cwd,"D:/work project");assert_eq!(options.settings["model"],"custom-model");assert_eq!(options.settings["sandbox"],"workspace-write");
         assert!(codex_options(&["exec".into(),"task".into()],"D:/work").is_none());
-        assert!(codex_options(&["resume".into(),"--last".into()],"D:/work").is_none());
+        assert!(codex_options(&["resume".into(),"--last".into()],"D:/work").unwrap().resume_picker);
+        let picker=codex_options(&["resume".into()],"D:/work").unwrap();
+        assert!(picker.resume_picker && picker.resume.is_none());
+        let picker=codex_options(&["resume".into(),"--all".into(),"-C".into(),"D:/other".into()],"D:/work").unwrap();
+        assert!(picker.resume_picker);assert_eq!(picker.cwd,"D:/other");assert_eq!(picker.tui,["--all"]);
     }
     #[test]fn native_windows_arguments_are_literal(){
         assert_eq!(quote_argument("hello world"),"\"hello world\"");

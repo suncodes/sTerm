@@ -79,6 +79,7 @@ pub struct Session {
     pub interactions: Vec<Interaction>, pub tasks: Vec<AgentTask>,
     pub permissions: Value, pub queued_inputs: Vec<Value>, pub activity: Value,
     pub turns: Vec<Value>, pub notices: Vec<Value>, pub metadata: Value, pub clock_ms: u64,
+    pub history_available: bool,
     pub error: Option<String>,
 }
 
@@ -135,7 +136,12 @@ pub enum Event {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Batch { pub session_id: String, #[serde(default)] pub previous_session_id: Option<String>, pub events: Vec<Value> }
+pub struct Batch {
+    pub session_id: String,
+    pub previous_session_id: Option<String>,
+    pub transcript_path: Option<String>,
+    pub events: Vec<Value>,
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Change { pub seq: u64, pub events: Vec<Event> }
