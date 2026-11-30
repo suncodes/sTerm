@@ -4,6 +4,18 @@ All notable changes to sTerm are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-11-30
+
+### Added
+
+- Load earlier messages in shared Codex and Claude Code conversations while keeping the current reading position.
+
+### Fixed
+
+- Follow the session selected by `codex resume` at startup and route web input to that session.
+- Keep the web view synchronized when the terminal switches sessions.
+- Filter Claude Code's injected context from the visible conversation after resuming.
+
 ## [0.3.0] - 2026-11-29
 
 ### Changed
