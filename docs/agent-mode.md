@@ -16,6 +16,8 @@ Shell 内的临时入口仅路由启动命令，不代表已接入；已有 Shel
 
 不会为接入写入用户 Shell profile、修改全局 PATH、修改 CLI 的用户配置，或接管在别处已经运行的进程。仍使用 CLI 自己的 API Key / 模型网关配置，无需官方云端远程功能。
 
+新建 PowerShell 标签页时，若 `agent-shell.ps1` 无法加载并提示「在此系统上禁止运行脚本」，请先检查当前会话的执行策略。 [PowerShell 脚本执行策略排查](../KNOWN_ISSUES.md#powershell-禁止运行-agent-初始化脚本)
+
 ## 启动兼容范围
 
 - Claude 普通交互、常用参数及原生 --resume 通过本次 --plugin-dir 加载桥接。
