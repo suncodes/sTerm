@@ -38,6 +38,7 @@ body{font:12px "Segoe UI","Microsoft YaHei UI",system-ui,sans-serif;background:v
 .operation-error{background:#403237;border-bottom:1px solid #65464f;color:#eac3cc}.operation-error .touch-button{width:30px;height:30px}
 .conversation{flex:1;min-height:min(60px,12vh);overflow:auto;background:#242428;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-gutter:stable both-edges;scrollbar-color:#5a5a64 transparent}
 .messages{width:var(--content-column);padding:22px 0 26px;margin:0 auto;line-height:1.8;font-size:13px}
+.history-status{width:var(--content-column);margin:18px auto 0;color:#9999a6;font-size:11px;line-height:1.6;text-align:center}
 .day-label{text-align:center;color:#9393a1;font-size:10px;margin-bottom:22px;letter-spacing:.04em}
 .message{margin-bottom:24px;overflow-wrap:anywhere}.message-heading{display:flex;align-items:center;gap:7px;margin-bottom:9px;font-size:11px;color:#cfcfd7;font-weight:500}
 .message-heading small{font-size:10px;font-weight:400;color:#9e9eab}.message-text{color:#dddde3;line-height:1.9}.message-text p+p{margin-top:10px}

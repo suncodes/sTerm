@@ -112,7 +112,7 @@ pub async fn prepare_arguments(app: &AppHandle, state: &State, tab: u32, generat
             let mut request=settings;
             request["cwd"]=json!(cwd);
             let response = if let Some(resume) = resume {
-                request["threadId"] = json!(resume); client.call("thread/resume", request).await?
+                request["threadId"] = json!(resume); request["excludeTurns"]=json!(true); client.call("thread/resume", request).await?
             } else {
                 client.call("thread/start", request).await?
             };
@@ -120,9 +120,11 @@ pub async fn prepare_arguments(app: &AppHandle, state: &State, tab: u32, generat
             // 新 thread 在持久化前不能由原生 TUI resume。设置名称使其落盘，避免空会话 bootstrap 失败。
             if is_new { client.call("thread/name/set", json!({"threadId":thread,"name":"sTerm Agent"})).await?; }
             client.bind(&runtime, &thread, &response).await?;
+            let endpoint = super::codex_proxy::start(&runtime,&endpoint,&bearer,client,state.hub.clone()).await?;
+            let env_name = format!("{env_name}_{}",uuid::Uuid::new_v4().simple());
             Ok(Launch { runtime_id: runtime.clone(), program: program.to_string_lossy().into_owned(),
                 args: {let mut args=vec!["resume".into(), thread, "--remote".into(), endpoint, "--remote-auth-token-env".into(), env_name.clone(), "-C".into(), cwd.into()];args.extend(native_args);args},
-                env: vec![(env_name, bearer)] })
+                env: vec![(env_name, token)] })
         }
     }.await;
     if result.is_err() { state.hub.remove(&runtime); }

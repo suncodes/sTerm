@@ -560,6 +560,19 @@ try:
  assert commands[-1]["action"]=="continueBlocked" and commands[-1]["turnId"]=="turn" and commands[-1]["reviewId"]=="review-2"
  assert "text" not in commands[-1] and "message" not in commands[-1]
  print("PASS Chrome mobile touch review, long material, short viewport, readonly, refresh, stale confirmation and one native continuation",flush=True)
+ browser.evaluate('document.querySelector("#agent-draft").value="draft for original session";document.querySelector("#agent-draft").dispatchEvent(new Event("input"));true')
+ original_session=row["sessionId"]
+ row.update(sessionId="resumed-session",state="idle",turnId="",activity={},interactions=[],items=[item("restored","user","restored history")],metadata={"history":{"hasMore":True,"loaded":1}});row["seq"]+=1
+ browser.until('document.querySelector("#agent-messages").textContent.includes("restored history") && document.querySelector("#agent-draft").value===""')
+ browser.until('!document.querySelector("#history-status").hidden && document.querySelector("#history-status").textContent.includes("1")')
+ browser.evaluate('document.querySelector("#agent-draft").value="input for resumed session";document.querySelector("#agent-draft").dispatchEvent(new Event("input"));document.querySelector("#agent-composer").requestSubmit();true')
+ browser.until('document.querySelector("#agent-draft").value===""')
+ assert commands[-1]["sessionId"]=="resumed-session" and commands[-1]["text"]=="input for resumed session"
+ row.update(sessionId=original_session,items=[],metadata={});row["seq"]+=1
+ browser.until('document.querySelector("#agent-draft").value==="draft for original session" && document.querySelector("#history-status").hidden')
+ browser.call("Page.reload")
+ browser.until('document.querySelector("#agent-draft").value==="draft for original session" && !document.querySelector("#agent-draft").disabled')
+ print("PASS Chrome native session replacement restores the right history, separates drafts and sends the current native identity",flush=True)
 except Exception:
  if browser:
   shot("failure.png")

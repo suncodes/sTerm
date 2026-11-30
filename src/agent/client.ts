@@ -47,8 +47,9 @@ function policyLabel(row:AgentSession):string{
 }
 function showNotice(text=""):void{byId("notice-text").textContent=text;notice.hidden=!text;}
 function toast(text:string):void{byId("toast").textContent=text;byId("toast").hidden=false;clearTimeout(toastTimer);toastTimer=window.setTimeout(()=>byId("toast").hidden=true,2300);}
-function saveDraft(id:string,text:string):void{if(!id)return;drafts.set(id,text);try{sessionStorage.setItem("sterm-agent-draft-"+id,text);}catch{/* 配额不足时保留内存。 */}}
-function restoreDraft(id:string):string{try{return drafts.get(id)??sessionStorage.getItem("sterm-agent-draft-"+id)??"";}catch{return drafts.get(id)??"";}}
+function draftKey(id:string,sessionId=snapshots.get(id)?.sessionId??""):string{return JSON.stringify([id,sessionId]);}
+function saveDraft(id:string,text:string):void{if(!id)return;const key=draftKey(id);drafts.set(key,text);try{sessionStorage.setItem("sterm-agent-draft-"+key,text);}catch{/* 配额不足时保留内存。 */}}
+function restoreDraft(id:string):string{const key=draftKey(id);try{return drafts.get(key)??sessionStorage.getItem("sterm-agent-draft-"+key)??"";}catch{return drafts.get(key)??"";}}
 async function request<T>(path:string,body?:unknown):Promise<T>{
   const response=await fetch(path,{signal:AbortSignal.timeout(8000),method:"POST",headers:{"content-type":"application/json"},body:body===undefined?undefined:JSON.stringify(body),credentials:"same-origin",cache:"no-store"});
   if(response.status===401){authenticated=false;connected=false;byId("agent-layout").hidden=true;closeSheet();void login.check();throw new Error("访问授权已失效，请重新登录");}
@@ -145,7 +146,7 @@ function select(id:string):void{
   saveCardDraft();cardRequest="";cardKey="";
   const block=byId("blocked-card");block.hidden=true;block.replaceChildren();delete block.dataset.key;delete block.dataset.review;
   closeSheet();current=id;try{sessionStorage.setItem(storedSession,id);}catch{/* 使用内存选择。 */}
-  draft.value=restoreDraft(id);timelineView.clear();taskTimeline=undefined;approvals.replaceChildren();approvals.dataset.key="";showNotice();closeSheet();
+  draft.value=restoreDraft(id);timelineView.clear();byId("history-status").hidden=true;taskTimeline=undefined;approvals.replaceChildren();approvals.dataset.key="";showNotice();closeSheet();
   renderRoster(roster);const row=active();if(row)render(row);
   else{byId("agent-title").textContent=id?"正在连接…":"等待分享会话";byId("agent-path").textContent="";byId("agent-state").textContent="";byId("share-access").textContent="";byId("agent-settings").hidden=true;byId("activity-bar").hidden=true;}
   syncControls();
@@ -171,6 +172,8 @@ function render(row:AgentSession):void{
   const options=[...new Set([row.model,...row.models])].filter(Boolean);
   if(model.dataset.key!==options.join("|")){model.replaceChildren(...options.map(value=>new Option(value,value)));model.dataset.key=options.join("|");}model.value=row.model;
   timelineView.render(row,conversationItems(row).filter(item=>!item.agentId));
+  const history=row.metadata?.history as {hasMore?:boolean;loaded?:number}|undefined;
+  byId("history-status").hidden=!history?.hasMore;byId("history-status").textContent=history?.hasMore?"当前显示最近 "+(history.loaded??row.items.filter(item=>!item.agentId).length)+" 条记录；更早历史保留在原生 Agent 中。":"";
   renderApprovals(row);renderInteractions(row);renderBlocked(row);
   byId("activity-bar").hidden=false;byId("activity-dot").dataset.state=row.state;
   if(row.state==="idle"||row.state==="exited")queues.delete(row.runtimeId);
@@ -296,7 +299,14 @@ async function poll():Promise<void>{
       if(typeof result.clockMs==="number")clockAnchors.set(id,{received:performance.now(),clock:result.clockMs});
       let next=result.snapshot;
       if(result.changes){const old=snapshots.get(id);next=old?applyChanges(old,result.changes)??undefined:undefined;if(!next)next=(await request<{snapshot:AgentSession}>("/api/agents/"+id)).snapshot;}
-      if(next){if(next.protocolVersion!==1)throw new Error("Agent 协议版本不兼容，请更新 sTerm");if(typeof result.clockMs!=="number"&&result.snapshot&&typeof next.clockMs==="number")clockAnchors.set(id,{received:performance.now(),clock:next.clockMs});snapshots.set(id,next);if(id===current)render(next);}
+      if(next){
+        if(next.protocolVersion!==1)throw new Error("Agent 协议版本不兼容，请更新 sTerm");
+        const first=!snapshots.has(id),changed=!first&&snapshots.get(id)!.sessionId!==next.sessionId;
+        if(changed&&id===current){saveDraft(id,draft.value);saveCardDraft();closeSheet();cardRequest="";cardKey="";queues.delete(id);}
+        if(typeof result.clockMs!=="number"&&result.snapshot&&typeof next.clockMs==="number")clockAnchors.set(id,{received:performance.now(),clock:next.clockMs});
+        snapshots.set(id,next);
+        if(id===current){if(first||changed){draft.value=restoreDraft(id);conversation.scrollTop=conversation.scrollHeight;}render(next);}
+      }
     }
     connection.textContent="已连接";connection.dataset.state="connected";syncControls();
   }catch(error){
@@ -504,17 +514,17 @@ document.addEventListener("submit",event=>{
 byId("queue-add").onclick=()=>{
   const row=active(),text=draft.value,id=current;if(!row?.capabilities.queue||!text.trim()||submitting.has(id))return;
   submitting.add(id);syncControls();
-  void command({action:"queue",operation:"add",text},row).then(()=>{if(current===id&&draft.value===text){draft.value="";saveDraft(id,"");}}).catch(()=>{}).finally(()=>{submitting.delete(id);syncControls();});
+  void command({action:"queue",operation:"add",text},row).then(()=>{if(current===id&&active()?.sessionId===row.sessionId&&draft.value===text){draft.value="";saveDraft(id,"");}}).catch(()=>{}).finally(()=>{submitting.delete(id);syncControls();});
 };
 
 draft.oninput=()=>{saveDraft(current,draft.value);syncControls();};
 byId<HTMLFormElement>("agent-composer").onsubmit=event=>{
   event.preventDefault();const row=active();if(!row||!draft.value.trim()||submitting.has(current)||!writable()||!row.capabilities.send)return;
-  const text=draft.value,id=current,queued=busy(row);submitting.add(id);syncControls();
+  const text=draft.value,id=current,key=draftKey(id,row.sessionId),queued=busy(row);submitting.add(id);syncControls();
   void command({action:"sendText",text},row).then(()=>{
-    if(queued){queues.set(id,[...(queues.get(id)??[]),text]);}
-    if(drafts.get(id)===text){drafts.delete(id);try{sessionStorage.removeItem("sterm-agent-draft-"+id);}catch{/* 内存状态已更新。 */}}
-    if(current===id&&draft.value===text)draft.value="";
+    if(queued&&snapshots.get(id)?.sessionId===row.sessionId){queues.set(id,[...(queues.get(id)??[]),text]);}
+    if(drafts.get(key)===text){drafts.delete(key);try{sessionStorage.removeItem("sterm-agent-draft-"+key);}catch{/* 内存状态已更新。 */}}
+    if(current===id&&active()?.sessionId===row.sessionId&&draft.value===text)draft.value="";
   }).catch(()=>{}).finally(()=>{submitting.delete(id);syncControls();});
 };
 draft.onkeydown=event=>{if(event.key==="Enter"&&(event.ctrlKey||event.metaKey)&&!event.isComposing){event.preventDefault();byId<HTMLFormElement>("agent-composer").requestSubmit();}};

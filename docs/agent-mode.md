@@ -20,8 +20,10 @@ Shell 内的临时入口仅路由启动命令，不代表已接入；已有 Shel
 
 - Claude 普通交互、常用参数及原生 --resume 通过本次 --plugin-dir 加载桥接。
 - Codex 普通启动、单个初始 prompt、resume 会话 ID、-m / --model、-s / --sandbox、-a / --ask-for-approval、-C / --cd、--no-alt-screen 可接入。
-- 接入后的 Codex TUI 显式携带 -C 与本次解析后的绝对工作目录，原生 /resume 默认按该目录筛选。用户指定的相对目录先按当前 Shell 目录解析；不拦截 /resume，也不限制主动查看全部历史。
-- Codex 交互式历史选择器、--last、配置覆盖、profile、--remote 等其他参数暂用原生 CLI，不自动共享到 Agent 页面。CLI 内部切换新 thread 的自动跟随仍未支持。
+- 接入后的 Codex TUI 显式携带 -C 与本次解析后的绝对工作目录，原生 /resume 默认按该目录筛选。用户指定的相对目录先按当前 Shell 目录解析；历史列表与选择器由原生 CLI 提供，保留主动查看全部历史的入口。
+- 已接入的 Codex 在 TUI 内使用 /new、/resume 或普通 /fork 时，网页跟随该终端成功附加的原生会话；列表查询和历史预览不会切换网页。每个终端通过独立认证的本机代理连接共用 app-server，不能按目录或其他会话的活动推测归属。已由另一终端托管的会话会提示切换到已有终端。
+- Claude 的 /clear、/resume、/branch 通过 classic.SessionStart 和当前原生 session ID 同步；不等待下一次模型回合。切换时旧输入、审批、流式片段和迟到工具结果失效。
+- 启动命令中的 Codex 交互式历史选择器、--last、配置覆盖、profile、--remote 等其他参数暂用原生 CLI，不自动共享到 Agent 页面。
 - 版本不兼容或接入失败时提示原因，继续原生 CLI；帮助、版本、非交互命令保留原有行为。某些未支持参数会提示「未接入网页 Agent 模式」。
 - 首次信任、登录、权限确认等原生对话框仍在电脑终端处理；不用网页假装已经接入。
 
@@ -65,11 +67,13 @@ sTerm 复用一个对外网页入口、配对 Cookie、访问码、Origin 校验
 
 启动包装生成在应用数据目录 agent-runtime/shell，通过当前 Shell 的函数或局部 PATH 加载。凭据绑定当前 sTerm 实例、终端标签和代际；退出后失效。直接输入完整 exe 路径、WSL 或 SSH 不经过本地包装。
 
-Claude Mod 位于 agent-runtime/claude/<runtimeId>，本次启动通过 --plugin-dir 加载；桥接令牌通过独立子进程环境传入。Codex 后端使用认证令牌，命令行仅传摘要，原文通过 TUI 子进程环境传入。模型 API Key 不发给网页。
+Claude Mod 位于 agent-runtime/claude/<runtimeId>，本次启动通过 --plugin-dir 加载；桥接令牌通过独立子进程环境传入。Codex 后端使用认证令牌，命令行仅传摘要；每个 TUI 使用独立 runtime 令牌接入本机代理，代理持有上游令牌。模型 API Key 不发给网页。
 
 接入时核对原生进程路径及父进程，只托管当前 Shell 创建的 Agent。网页结束 Agent 不按进程名称批量终止，不结束已有安装版或其他终端会话。
 
-快照 protocolVersion=1，使用 seq、runtimeId、原生 sessionId/threadId 和终端 generation。消息有条数及字节上限，大工具结果截断；回放不足则重新取快照。消息在内存，原生历史仍由 CLI 保存。草稿使用当前浏览器标签页的 sessionStorage。
+快照 protocolVersion=1，使用 seq、runtimeId、原生 sessionId/threadId 和终端 generation。Codex 按原生游标读取最近最多 800 条记录，Claude 按原生消息顺序恢复最近最多 500 条及桥接大小上限；宿主快照另受 2 MiB、单条 64 KiB 等限制。超限保留最近内容，网页说明当前加载范围，更早记录由原生 CLI 保存；历史读取失败明确提示并保留已有内容。网页暂不提供向前翻页。
+
+会话切换期间拒绝网页写入，成功后强制刷新快照并恢复当前会话的历史、权限和状态。切换失败或原生结果不明时，网页保持暂停并提示在终端重新选择；不会把输入发送到之前的会话。草稿按 runtimeId 与原生 sessionId 隔离，保存在当前浏览器标签页的 sessionStorage；恢复旧会话时取回对应草稿。Claude 桥接换绑同时校验上一会话 ID，拒绝迟到快照把网页改回旧会话。
 
 网页命令以 commandId 去重；结果不明时查询回执、不重发输入。取消分享、降权、撤销设备和替换会话后，未分发的操作会被拒绝。
 
@@ -98,6 +102,8 @@ pwsh -NoProfile -File "scripts/test-agent-mode.ps1" -ChromePath "C:/path/to/Goog
 ~~~
 
 脚本创建项目 .tmp/ 下的独立配置与模拟服务，构建临时调试版，验证后退出进程并尝试清理。调试时可加 -KeepArtifacts。不会读取真实 API Key、更新已安装 sTerm 或升级 CLI。
+
+使用 -SessionsOnly 专门验证真实 TUI 内部切换：Codex /new 与 /resume 选择器、Claude /clear 与 /resume，检查历史恢复、草稿隔离、Chrome 输入在当前终端出现，以及同目录另一会话不串线。
 
 ## 尚需验收
 

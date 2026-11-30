@@ -1,5 +1,6 @@
 // 由 sTerm 注入本次运行的 CONFIG；只使用当前 Claude 安装版公开 Mod API。
 let sessionId = "", sequence = 0, model = "", headers;
+let sessionRevision = 0, previousSessionId = "", synchronizing;
 let sessionActive = false, timersStarted = false, polling = false, flushing = false, needsSnapshot = true;
 let queue = [];
 let currentActivity = {};
@@ -11,6 +12,27 @@ const transcripts = new Map(), turnRecords = new Map(), backgroundTasks = new Ma
 const nativeNotifications = new Set();
 const historyBusy = new Set();
 const boundedData = value => JSON.stringify(value ?? {}).length > 60000 ? {truncated:true} : value;
+function replaceSession(native) {
+  previousSessionId = sessionId; sessionId = native; sessionRevision++; sessionActive = true;
+  queue = []; currentActivity = {}; needsSnapshot = true;
+  loops.clear(); requests.clear(); toolCalls.clear(); transcripts.clear(); turnRecords.clear(); backgroundTasks.clear(); taskInfo.clear(); historyBusy.clear(); nativeNotifications.clear();
+}
+async function synchronize($) {
+  if (synchronizing) return synchronizing;
+  synchronizing = (async () => {
+    const native = await $.session.id();
+    if (native !== sessionId || !sessionActive) {
+      replaceSession(native);
+      try {
+        const identity=await $.http.fetch(CONFIG.url+"/identity",{headers,timeoutMs:1500});
+        const current=identity.status<400?JSON.parse(identity.text).sessionId:null;
+        if(typeof current==="string"&&current!==native)previousSessionId=current;
+      } catch {}
+      await describe($);
+    }
+  })();
+  try { await synchronizing; } finally { synchronizing = null; }
+}
 const toolInput = event => event.tool_input ?? Object.fromEntries(Object.entries(event).filter(([key])=>!["tool","tool_use_id","agentId","requestMeta","consent"].includes(key)));
 const timeline = agentId => { const key=agentId||""; if(!transcripts.has(key))transcripts.set(key,[]); return transcripts.get(key); };
 function putItem(item) {
@@ -60,14 +82,21 @@ function resolveRequest(id, nativeFinished = false) {
 async function flush($) {
   if (flushing || !sessionId || !queue.length) return;
   flushing = true;
+  const native = sessionId, revision = sessionRevision, previous = previousSessionId;
   const batch = [];let length=0;
   while(queue.length&&batch.length<128){const size=JSON.stringify(queue[0]).length;if(batch.length&&length+size>240000)break;length+=size;batch.push(queue.shift());}
   try {
     const response = await $.http.fetch(CONFIG.url + "/event", {
-      method: "POST", headers, body: JSON.stringify({ sessionId, events: batch }), timeoutMs: 1500,
+      method: "POST", headers, body: JSON.stringify({ sessionId: native, previousSessionId: previous, events: batch }), timeoutMs: 1500,
     });
-    if (response.status >= 400) throw new Error("bridge " + response.status);
-  } catch { needsSnapshot = true; }
+    if (response.status >= 400) {
+      if (response.status===409 && revision===sessionRevision) {
+        const identity=await $.http.fetch(CONFIG.url+"/identity",{headers,timeoutMs:1500});
+        if(identity.status<400&&revision===sessionRevision)previousSessionId=JSON.parse(identity.text).sessionId||"";
+      }
+      throw new Error("bridge " + response.status);
+    }
+  } catch { if (revision === sessionRevision) needsSnapshot = true; }
   finally { flushing = false; }
 }
 function taskEvent(info, state, turnId = "", message = "") {
@@ -78,12 +107,14 @@ function taskEvent(info, state, turnId = "", message = "") {
 async function history($, agentId = "") {
   if (historyBusy.has(agentId)) return;
   historyBusy.add(agentId);
+  const revision = sessionRevision;
   try {
     if(transcripts.has(agentId)) {
       emit(agentId?{type:"taskItems",agentId,items:timeline(agentId)}:{type:"items",items:timeline(agentId)});
       if(!agentId)needsSnapshot=false;return;
     }
     let messages = await $.session.messages({as:"api",...(agentId?{agentId}:{})});
+    if (revision !== sessionRevision) return;
     if(!Array.isArray(messages))messages=[];
     const items = [], prefix = agentId ? agentId + ":" : "";
     for (let index = 0; index < messages.length; index++) {
@@ -103,23 +134,29 @@ async function history($, agentId = "") {
       }
     }
     let size = 0; const bounded = [];
-    for (const item of items.reverse()) { size += JSON.stringify(item).length; if (size > 200000) break; bounded.unshift(item); }
+    for (const item of items.reverse()) { item.data=boundedData(item.data);size += JSON.stringify(item).length; if (size > 200000 || bounded.length >= 500) break; bounded.unshift(item); }
     transcripts.set(agentId,bounded);
     emit(agentId ? { type: "taskItems", agentId, items: bounded } : { type: "items", items: bounded });
+    if (!agentId) emit({type:"metadata",value:{history:{loaded:bounded.length,hasMore:bounded.length<items.length,status:"ready"}}});
     if (!agentId) needsSnapshot = false;
-  } catch (error) { emit({ type: "error", message: clipped(error) }); }
-  finally { historyBusy.delete(agentId); }
+  } catch (error) { if (revision === sessionRevision) emit({ type: "error", message: "历史记录加载失败："+clipped(error) }); }
+  finally { if (revision === sessionRevision) historyBusy.delete(agentId); }
 }
 async function agents($) {
-  try { for (const info of (await $.agent.list()).slice(0, 64)) emit(taskEvent(info)); }
+  const revision = sessionRevision;
+  try { const agents = await $.agent.list(); if (revision === sessionRevision) for (const info of agents.slice(0, 64)) emit(taskEvent(info)); }
   catch { /* 旧版未提供时，仍可显示 turn 事件观察到的子任务。 */ }
 }
 async function describe($) {
+  const revision = sessionRevision;
   const config = await $.config.list(), entry = config.find(item => item.key === "model");
-  model = await $.session.model();
+  const nativeModel = await $.session.model();
+  if (revision !== sessionRevision) return;
+  model = nativeModel;
   emit({ type: "ready", sessionId, model, models: [...new Set([model, ...(entry?.options || [])])],
     capabilities: { send: true, stop: true, models: Boolean(entry) && !entry.isLocked, plan: true, policy: false, approvals: true, queue: false } });
   await history($);for(const agentId of transcripts.keys())if(agentId)await history($,agentId);await agents($);
+  if (revision !== sessionRevision) return;
   emit({ type: "activity", value: currentActivity });
   emit({ type: "state", state: main()?.running ? "running" : main()?.state||"idle", turnId: main()?.running?main().turnId:"" });
   for (const request of requests.values()) emit({ type: "interaction", interaction: request.interaction });
@@ -127,10 +164,13 @@ async function describe($) {
   for(const task of backgroundTasks.values())emit({type:"task",task});
 }
 async function execute($, command) {
+  const revision = sessionRevision;
   try {
+    await synchronize($);
     if (command.sessionId !== sessionId) throw new Error("会话已切换");
     const claimed = await $.http.fetch(CONFIG.url + "/claim", { method: "POST", headers, body: JSON.stringify(command), timeoutMs: 1500 });
     if (claimed.status >= 400) throw new Error("操作已撤销或失效");
+    if (revision !== sessionRevision || command.sessionId !== await $.session.id()) throw new Error("会话已切换，操作已取消");
     switch (command.action) {
       case "sendText": {
         const submitted = await $.prompt.submit({ text: command.text, asUser: true, wait: false });
@@ -150,41 +190,48 @@ async function execute($, command) {
         await $.command.run({ command: "plan" }); break;
       default: throw new Error("不支持的操作");
     }
-    emit({ type: "result", id: command.id, ok: true, message: null });
-  } catch (error) { emit({ type: "result", id: command.id, ok: false, message: clipped(error) }); }
+    if (revision === sessionRevision) emit({ type: "result", id: command.id, ok: true, message: null });
+  } catch (error) { if (revision === sessionRevision) emit({ type: "result", id: command.id, ok: false, message: clipped(error) }); }
   void flush($);
 }
 async function poll($) {
-  if (polling || !sessionId || !sessionActive) return;
+  if (polling || !sessionId || !headers) return;
   polling = true;
   try {
+    await synchronize($);
+    if (!sessionActive) return;
+    const revision = sessionRevision;
     const response = await $.http.fetch(CONFIG.url + "/poll", { headers, timeoutMs: 1500 });
     if (response.status >= 400) throw new Error("bridge " + response.status);
+    if (revision !== sessionRevision) return;
     const batch = JSON.parse(response.text);
     if (needsSnapshot) { queue = []; await describe($); }
+    if (revision !== sessionRevision) return;
+    await flush($);
     for (const command of batch.commands || []) await execute($, command);
   } catch { needsSnapshot = true; }
   finally { polling = false; }
 }
 // 等待必须在真正的 $ API 调用内；普通 Promise/定时器会消耗 Mod hook 的 10 秒自身预算。
 async function waitResponse($, next, request) {
+  const revision = sessionRevision;
   const { id } = request.interaction;
   requests.set(id, request);
-  const aborted = () => resolveRequest(id, true);
+  const aborted = () => { if (revision === sessionRevision) resolveRequest(id, true); };
   next.signal.addEventListener("abort", aborted, { once: true });
   try {
     // 与并发 flush 分开确认注册，避免 busy flush 提前返回后 wait 误判“已结束”。
     const registered = await $.http.fetch(CONFIG.url + "/event", {
       method: "POST", headers, body: JSON.stringify({ sessionId, events: [{ type: "interaction", interaction: request.interaction }] }), timeoutMs: 1500,
     });
-    if (registered.status >= 400) return null;
-    while (!next.signal.aborted && requests.has(id) && sessionActive) {
+    if (registered.status >= 400 || revision !== sessionRevision) return null;
+    while (!next.signal.aborted && requests.has(id) && sessionActive && revision === sessionRevision) {
       const response = await $.http.fetch(CONFIG.url + "/wait/" + encodeURIComponent(id), { headers, timeoutMs: 25000 });
       if (response.status >= 400) return null;
       const batch = JSON.parse(response.text);
       if (batch.resolved) return null;
       if (batch.command) {
-        if (!requests.has(id) || next.signal.aborted) return null;
+        if (!requests.has(id) || next.signal.aborted || revision !== sessionRevision) return null;
         request.commandId = batch.command.id;
         return batch.command.response;
       }
@@ -194,7 +241,7 @@ async function waitResponse($, next, request) {
   finally {
     next.signal.removeEventListener("abort", aborted);
     // Native signal/工具结束会同步清理网页卡片；断桥交回原生，不产生默认批准。
-    if (!request.commandId) { resolveRequest(id); await flush($); }
+    if (!request.commandId && revision === sessionRevision) { resolveRequest(id); await flush($); }
   }
 }
 function sourceFor(event) {
@@ -235,10 +282,13 @@ function permissionResult(interaction, event, answer) {
 }
 export function register(on) {
   on("session.start", async ($, event, next) => {
-    sessionId = await $.session.id(); sessionActive = true;
+    const native = await $.session.id();
     const token = await $.env.get("__STERM_TOKEN_ENV__"); if (!token) return next(event);
     headers = { "content-type": "application/json", authorization: "Bearer " + token };
-    queue = []; currentActivity={};loops.clear(); requests.clear(); toolCalls.clear();transcripts.clear();turnRecords.clear();backgroundTasks.clear();taskInfo.clear();historyBusy.clear();nativeNotifications.clear();
+    if (!sessionId) {
+      try { const identity=await $.http.fetch(CONFIG.url+"/identity",{headers,timeoutMs:1500}); if(identity.status<400)sessionId=JSON.parse(identity.text).sessionId||""; } catch {}
+    }
+    replaceSession(native);
     try { await describe($); } catch { needsSnapshot = true; }
     if (!timersStarted) {
       timersStarted = true; $.clock.every(100, () => { void flush($); }); $.clock.every(200, () => { void poll($); });
@@ -246,16 +296,19 @@ export function register(on) {
     return next(event);
   });
   on("session.end", async ($, event, next) => {
+    if (sessionId !== await $.session.id()) return next(event);
     sessionActive = false;
     for (const id of requests.keys()) resolveRequest(id);
     loops.clear(); toolCalls.clear(); needsSnapshot = true;
     emit({ type: "state", state: "offline", turnId: "" }); void flush($); return next(event);
   });
+  on("classic.SessionStart", async ($,event,next) => {
+    await synchronize($);await flush($);return next(event);
+  });
   on("turn.start", async ($, event, next) => {
     const agentId = event.agentId || "", streamId = (agentId ? agentId + ":" : "") + "live-" + (++sequence);
     if (!agentId) {
-      const native = await $.session.id();
-      if (native !== sessionId) { sessionId = native; queue = [];currentActivity={};nativeNotifications.clear();loops.clear();requests.clear();toolCalls.clear();transcripts.clear();turnRecords.clear();backgroundTasks.clear();taskInfo.clear();needsSnapshot = true; }
+      await synchronize($);
       emit({ type: "activity", value: {} }); emit({ type: "state", state: "running", turnId: event.turnId });
     } else { emit(taskEvent({ id: agentId }, "running", event.turnId)); void agents($); }
     loops.set(agentId, { streamId, turnId: event.turnId, running: true, startedAtMs:Date.now(),blocks:new Map() });
@@ -264,9 +317,10 @@ export function register(on) {
     return next(event);
   });
   on("turn.step", async function* ($, event, next) {
+    const revision = sessionRevision;
     const stream = next(event), loop = loopFor(event.agentId);
     for await (const chunk of stream) {
-      if(loop&&["text","thinking","tool","input"].includes(chunk.kind)) {
+      if(revision===sessionRevision&&loop&&["text","thinking","tool","input"].includes(chunk.kind)) {
         const key=event.index+":"+chunk.index;
         let item=loop.blocks.get(key);
         if(!item){item={id:chunk.kind==="tool"?(event.agentId?event.agentId+":":"")+chunk.id:loop.streamId+":"+key,kind:chunk.kind==="thinking"?"thinking":chunk.kind==="tool"||chunk.kind==="input"?"tool":"assistant",text:"",title:chunk.name||"",status:"running",turnId:loop.turnId,agentId:event.agentId||"",data:{stepIndex:event.index,blockIndex:chunk.index,startedAtMs:Date.now(),timeSource:"observed"}};loop.blocks.set(key,item);}
@@ -274,13 +328,14 @@ export function register(on) {
         if(chunk.kind==="input") {item.data.inputJson=clipped((item.data.inputJson||"")+chunk.json);try{item.data.input=JSON.parse(item.data.inputJson);}catch{}}
         putItem({...item});
       }
-      if(loop&&chunk.kind==="stop"){for(const [key,item] of loop.blocks)if(key.startsWith(event.index+":")){if(item.kind!=="tool"){item.status="completed";putItem({...item});}}}
+      if(revision===sessionRevision&&loop&&chunk.kind==="stop"){for(const [key,item] of loop.blocks)if(key.startsWith(event.index+":")){if(item.kind!=="tool"){item.status="completed";putItem({...item});}}}
       yield chunk;
     }
     return await stream.result;
   });
   on("turn.complete", async ($, event, next) => {
     const agentId = event.agentId || "", loop = loopFor(agentId);
+    if (!loop || loop.turnId !== event.turnId) return next(event);
     if (loop) loop.running = false;
     for (const [id, request] of requests) if (request.interaction.agentId === agentId && request.interaction.turnId === event.turnId) resolveRequest(id, true);
     const state = event.reason === "error" ? "failed" : event.reason === "aborted" || event.isAborted ? "interrupted" : event.reason === "refusal" ? "blocked" : "idle";
@@ -310,21 +365,22 @@ export function register(on) {
     if (next.origin?.plugin === "engine" && result.status >= 200 && result.status < 300 && main()?.running) emit({ type: "activity", value: {} });
     return result;
   });
-  on("prompt.submit",async($,event,next)=>{if(event.origin?.kind==="task-notification"&&taskNotification(event.text)){nativeNotifications.add(event.text);if(nativeNotifications.size>64)nativeNotifications.delete(nativeNotifications.values().next().value);}return next(event);});
-  on("classic.UserPromptSubmit", async ($, event, next) => { emit({ type: "settings", model: null, policy: event.permission_mode || "" });const notification=nativeNotifications.delete(event.prompt)||event.source==="system"&&taskNotification(event.prompt);if(event.prompt&&!notification)putItem({id:"user-"+(++sequence),kind:event.source==="system"?"activity":"user",title:event.source==="system"?"系统通知":"",text:clipped(event.prompt),status:"completed",turnId:"",agentId:"",data:{}});return next(event); });
+  on("prompt.submit",async($,event,next)=>{await synchronize($);if(event.origin?.kind==="task-notification"&&taskNotification(event.text)){nativeNotifications.add(event.text);if(nativeNotifications.size>64)nativeNotifications.delete(nativeNotifications.values().next().value);}return next(event);});
+  on("classic.UserPromptSubmit", async ($, event, next) => { await synchronize($);emit({ type: "settings", model: null, policy: event.permission_mode || "" });const notification=nativeNotifications.delete(event.prompt)||event.source==="system"&&taskNotification(event.prompt);if(event.prompt&&!notification)putItem({id:"user-"+(++sequence),kind:event.source==="system"?"activity":"user",title:event.source==="system"?"系统通知":"",text:clipped(event.prompt),status:"completed",turnId:"",agentId:"",data:{}});return next(event); });
   on("classic.PostModelSwitch", async ($, event, next) => { model = event.to_model; emit({ type: "settings", model, policy: null }); return next(event); });
   on("agent.spawn", async ($, event, next) => { const result = await next(event); await agents($); return result; });
   on("tool.call", async ($, event, next) => {
+    const revision = sessionRevision;
     const nativeId = event.tool_use_id || "call-" + (++sequence), agentId = event.agentId || "", loop = loopFor(agentId);
     const id = (agentId ? agentId + ":" : "") + nativeId;
     const startedAtMs=Date.now();let input=toolInput(event);
     toolCalls.set(nativeId, { tool: event.tool, input, agentId,itemId:id,permissionInput:JSON.stringify(input) });
-    const upsert = (status, text, result) => {try{input=JSON.parse(toolCalls.get(nativeId)?.permissionInput||JSON.stringify(input));}catch{}putItem({ id, kind: "tool", title: event.tool, text: clipped(text), status, turnId: loop?.turnId || "", agentId,data:{type:"claudeTool",tool:event.tool,input:boundedData(input),result:boundedData(result),startedAtMs,...(status!=="running"?{completedAtMs:Date.now(),durationMs:Date.now()-startedAtMs,timeSource:"observed"}:{})} });};
+    const upsert = (status, text, result) => {if(revision!==sessionRevision)return;try{input=JSON.parse(toolCalls.get(nativeId)?.permissionInput||JSON.stringify(input));}catch{}putItem({ id, kind: "tool", title: event.tool, text: clipped(text), status, turnId: loop?.turnId || "", agentId,data:{type:"claudeTool",tool:event.tool,input:boundedData(input),result:boundedData(result),startedAtMs,...(status!=="running"?{completedAtMs:Date.now(),durationMs:Date.now()-startedAtMs,timeSource:"observed"}:{})} });};
     upsert("running", "");
     try {
-      const result = await next(event); upsert(result.isError||result.deny ? "error" : "completed", toolSummary(result),result);backgroundResult(event.tool,input,result,id,agentId,startedAtMs);return result;
+      const result = await next(event); upsert(result.isError||result.deny ? "error" : "completed", toolSummary(result),result);if(revision===sessionRevision)backgroundResult(event.tool,input,result,id,agentId,startedAtMs);return result;
     } catch (error) { upsert("error", String(error)); throw error; }
-    finally { for (const [requestId, request] of requests) if (request.toolCallId === nativeId) resolveRequest(requestId, true); toolCalls.delete(nativeId); }
+    finally { if(revision===sessionRevision){for (const [requestId, request] of requests) if (request.toolCallId === nativeId) resolveRequest(requestId, true); toolCalls.delete(nativeId);} }
   });
   on("classic.PreToolUse", async ($, event, next) => {
     if (!toolCalls.has(event.tool_use_id)) toolCalls.set(event.tool_use_id,{tool:event.tool||event.tool_name,agentId:event.agentId||event.agent_id||""});

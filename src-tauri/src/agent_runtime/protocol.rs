@@ -135,7 +135,7 @@ pub enum Event {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Batch { pub session_id: String, pub events: Vec<Value> }
+pub struct Batch { pub session_id: String, #[serde(default)] pub previous_session_id: Option<String>, pub events: Vec<Value> }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Change { pub seq: u64, pub events: Vec<Event> }

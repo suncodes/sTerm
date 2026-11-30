@@ -6,6 +6,7 @@ pub(crate) mod hub;
 mod bridge;
 pub(crate) mod shell;
 mod codex;
+mod codex_proxy;
 mod codex_mapping;
 mod codex_block;
 mod codex_events;

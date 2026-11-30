@@ -6,14 +6,14 @@ import { readFile } from "node:fs/promises";
 async function modHarness(messages=[]) {
   const source = await readFile("integrations/claude-mod/hooks/register.js","utf8");
   const module = await import("data:text/javascript;base64,"+Buffer.from("const CONFIG={url:'http://bridge',};\n"+source+"\n//"+Math.random()).toString("base64"));
-  const hooks=new Map(),events=[],timers=[],waiting=[],commands=[];
+  const hooks=new Map(),events=[],batches=[],timers=[],waiting=[],commands=[];
   const $={
     session:{id:async()=>"session",model:async()=>"mock",messages:async()=>messages},
     config:{list:async()=>[{key:"model",options:["mock"]}]},
     agent:{list:async()=>[]},env:{get:async()=>"isolated"},
     clock:{every:(_,cb)=>{timers.push(cb);return{cancel(){}}}},
     http:{fetch:async(url,init={})=>{
-      if(url.endsWith("/event")){events.push(...JSON.parse(init.body).events);return{status:200,text:"{}"}}
+      if(url.endsWith("/event")){const batch=JSON.parse(init.body);batches.push(batch);events.push(...batch.events);return{status:200,text:"{}"}}
       if(url.includes("/wait/")) return new Promise(resolve=>waiting.push(resolve));
       if(url.endsWith("/poll"))return{status:200,text:JSON.stringify({commands:commands.splice(0)})};
       return{status:200,text:"{}"};
@@ -27,7 +27,7 @@ async function modHarness(messages=[]) {
   await invoke("session.start").result;
   await invoke("turn.start",{turnId:"turn"}).result;
   const flush=async()=>{for(const timer of timers)timer();await new Promise(resolve=>setImmediate(resolve));};
-  return{$,events,waiting,hooks,invoke,flush};
+  return{$,events,batches,waiting,commands,hooks,invoke,flush};
 }
 
 test("Claude AskUserQuestion uses the full question as answer key and supports multiple selections",async()=>{
@@ -126,4 +126,75 @@ test("Claude background work survives parent completion and session replacement 
   await h.flush();await h.flush();
   const ready=h.events.findLastIndex(event=>event.type==="ready");
   assert(ready>=0);assert.deepEqual(h.events.slice(ready).find(event=>event.type==="items").items,[]);
+});
+
+test("Claude detects an idle resume before dispatch and restores the selected history",async()=>{
+  const h=await modHarness([{role:"user",content:"first session"}]);
+  await h.invoke("turn.complete",{turnId:"turn",reason:"answer"}).result;await h.flush();
+  h.$.session.id=async()=>"resumed";
+  h.$.session.messages=async()=>[{role:"user",content:"resumed history"}];
+  const submitted=[];h.$.prompt={submit:async command=>{submitted.push(command.text);return{}}};
+  h.commands.push({id:"stale",sessionId:"session",action:"sendText",text:"wrong session"},{id:"current",sessionId:"resumed",action:"sendText",text:"right session"});
+  await h.flush();await h.flush();
+  assert.deepEqual(submitted,["right session"]);
+  const resumed=h.batches.filter(batch=>batch.sessionId==="resumed");
+  assert(resumed.some(batch=>batch.previousSessionId==="session"&&batch.events.some(event=>event.type==="ready")));
+  assert(resumed.flatMap(batch=>batch.events).some(event=>event.type==="items"&&event.items[0]?.text==="resumed history"));
+});
+
+test("Claude cancels a claimed web input when the native session changes during the claim",async()=>{
+  const h=await modHarness();await h.flush();
+  let claim;const original=h.$.http.fetch;
+  h.$.http.fetch=async(url,init)=>url.endsWith("/claim")?new Promise(resolve=>{claim=resolve}):original(url,init);
+  const submitted=[];h.$.prompt={submit:async command=>{submitted.push(command.text);return{}}};
+  h.commands.push({id:"old-command",sessionId:"session",action:"sendText",text:"do not send"});
+  await h.flush();assert(claim);
+  h.$.session.id=async()=>"new-session";
+  await h.invoke("turn.start",{turnId:"new-turn"}).result;
+  claim({status:200,text:"{}"});await h.flush();await h.flush();
+  assert.deepEqual(submitted,[]);
+});
+
+test("Claude clear and resume recover after session.end without another session.start hook",async()=>{
+  const h=await modHarness();await h.flush();
+  await h.invoke("session.end").result;await h.flush();
+  h.$.session.id=async()=>"after-clear";h.$.session.messages=async()=>[{role:"user",content:"selected history"}];
+  await h.invoke("classic.SessionStart",{source:"clear"}).result;await h.flush();
+  const current=h.batches.filter(batch=>batch.sessionId==="after-clear").flatMap(batch=>batch.events);
+  assert(current.some(event=>event.type==="ready"&&event.sessionId==="after-clear"));
+  assert(current.some(event=>event.type==="state"&&event.state==="idle"));
+  assert(current.some(event=>event.type==="items"&&event.items[0].text==="selected history"));
+});
+
+test("Claude rapid session replacement recovers a rejected identity transition without replaying old work",async()=>{
+  const h=await modHarness();await h.flush();
+  const original=h.$.http.fetch;let reject=true;
+  h.$.http.fetch=async(url,init)=>{
+    if(url.endsWith("/identity"))return{status:200,text:JSON.stringify({sessionId:"actual-hub-session"})};
+    if(url.endsWith("/event")&&reject&&JSON.parse(init.body).sessionId==="latest"){reject=false;return{status:409,text:"{}"}};
+    return original(url,init);
+  };
+  h.$.session.id=async()=>"latest";
+  await h.invoke("classic.SessionStart",{source:"resume"}).result;
+  await h.flush();await h.flush();
+  assert(h.batches.some(batch=>batch.sessionId==="latest"&&batch.previousSessionId==="actual-hub-session"&&batch.events.some(event=>event.type==="ready")));
+});
+
+test("Claude discards old asynchronous tool results after switching sessions",async()=>{
+  const h=await modHarness();let complete;
+  const pending=h.invoke("tool.call",{tool:"Bash",tool_use_id:"old-tool",command:"old"},()=>new Promise(resolve=>{complete=resolve}));
+  await h.flush();h.$.session.id=async()=>"new-session";
+  await h.invoke("turn.start",{turnId:"new-turn"}).result;await h.flush();
+  complete({result:{stdout:"late old result",backgroundTaskId:"old-job"}});await pending.result;await h.flush();
+  const current=h.batches.filter(batch=>batch.sessionId==="new-session").flatMap(batch=>batch.events);
+  assert(!current.some(event=>event.type==="upsert"&&event.item.id==="old-tool"));
+  assert(!current.some(event=>event.type==="task"&&event.task.id==="shell:old-job"));
+});
+
+test("Claude long histories retain the latest records even with oversized native tool data",async()=>{
+  const h=await modHarness([...Array.from({length:900},(_,index)=>({role:"user",content:"history-"+index})),{role:"assistant",content:[{type:"tool_use",id:"large",name:"Bash",input:{payload:"x".repeat(300000)}}]}]);
+  await h.flush();const events=h.events,items=events.find(event=>event.type==="items").items;
+  assert(items.length>1&&items.length<=500);assert.equal(items.at(-1).id,"large");assert.equal(items.at(-2).text,"history-899");
+  assert.equal(items.at(-1).data.truncated,true);
+  assert(events.some(event=>event.type==="metadata"&&event.value.history.hasMore));
 });

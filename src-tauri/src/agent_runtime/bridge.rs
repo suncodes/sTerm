@@ -21,6 +21,12 @@ async fn poll(State(hub): State<SharedHub>, Path(id): Path<String>, ConnectInfo(
     Ok(Json(json!({ "commands": hub.bridge_commands(&id) })))
 }
 
+async fn identity(State(hub): State<SharedHub>, Path(id): Path<String>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap) -> Result<Json<Value>, StatusCode> {
+    if !allowed(&hub,&id,&headers,peer) { return Err(StatusCode::UNAUTHORIZED); }
+    let session=hub.snapshot(&id,false).map_err(|_|StatusCode::NOT_FOUND)?;
+    Ok(Json(json!({"sessionId":session.session_id})))
+}
+
 async fn claim(State(hub): State<SharedHub>, Path(id): Path<String>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, Json(command): Json<super::protocol::Command>) -> Result<Json<Value>, StatusCode> {
     if !allowed(&hub, &id, &headers, peer) { return Err(StatusCode::UNAUTHORIZED); }
     hub.claim(&id, &command).map_err(|_| StatusCode::CONFLICT)?;
@@ -31,7 +37,7 @@ async fn event(State(hub): State<SharedHub>, Path(id): Path<String>, ConnectInfo
     if !allowed(&hub, &id, &headers, peer) { return Err(StatusCode::UNAUTHORIZED); }
     if batch.events.len() > 256 { return Err(StatusCode::PAYLOAD_TOO_LARGE); }
     let events: Result<Vec<Event>, _> = batch.events.into_iter().map(serde_json::from_value).collect();
-    hub.apply(&id, &batch.session_id, events.map_err(|_| StatusCode::BAD_REQUEST)?).map_err(|_| StatusCode::CONFLICT)?;
+    hub.apply_bridge(&id, &batch.session_id, batch.previous_session_id.as_deref(), events.map_err(|_| StatusCode::BAD_REQUEST)?).map_err(|_| StatusCode::CONFLICT)?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -59,7 +65,7 @@ impl Bridge {
         let address = format!("http://127.0.0.1:{}", listener.local_addr().map_err(|e| e.to_string())?.port());
         let shutdown = Arc::new(Notify::new());
         let done = shutdown.clone();
-        let router = Router::new().route("/bridge/{id}/poll", get(poll)).route("/bridge/{id}/event", post(event)).route("/bridge/{id}/claim", post(claim)).route("/bridge/{id}/wait/{request}", get(wait_interaction))
+        let router = Router::new().route("/bridge/{id}/identity",get(identity)).route("/bridge/{id}/poll", get(poll)).route("/bridge/{id}/event", post(event)).route("/bridge/{id}/claim", post(claim)).route("/bridge/{id}/wait/{request}", get(wait_interaction))
             .layer(DefaultBodyLimit::max(1024 * 1024)).with_state(hub);
         tokio::spawn(async move {
             let _ = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())

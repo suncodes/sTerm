@@ -12,6 +12,7 @@ const MAX_SNAPSHOT_TEXT: usize = 2 * 1024 * 1024;
 
 pub struct Record {
     pub session: Session,
+    suspended: bool,
     token: String,
     last_seen: Instant,
     pub pending: VecDeque<Command>,
@@ -50,8 +51,14 @@ fn trim(session: &mut Session) -> bool {
         if session.items.is_empty() { break; }
         changed = true;
         let item = session.items.remove(0);
+        if item.agent_id.is_empty() {
+            if !session.metadata.is_object() { session.metadata=json!({}); }
+            if !session.metadata["history"].is_object() { session.metadata["history"]=json!({}); }
+            session.metadata["history"]["hasMore"]=json!(true);
+        }
         bytes = bytes.saturating_sub(encoded_size(&item));
     }
+    if session.metadata["history"].is_object() { session.metadata["history"]["loaded"]=json!(session.items.iter().filter(|item|item.agent_id.is_empty()).count()); }
     for rows in [&mut session.turns, &mut session.notices] {
         let mut bytes: usize = rows.iter().map(encoded_size).sum();
         while bytes > 256 * 1024 && !rows.is_empty() { changed = true; bytes = bytes.saturating_sub(encoded_size(&rows.remove(0))); }
@@ -80,7 +87,7 @@ impl Hub {
             turns:Vec::new(), notices:Vec::new(), metadata:json!({}), clock_ms:super::presentation::now_ms(),
         };
         let mut inner = self.inner.lock().unwrap();
-        inner.records.insert(id.clone(), Record { session, token: token.clone(), last_seen: Instant::now(),
+        inner.records.insert(id.clone(), Record { session, suspended: false, token: token.clone(), last_seen: Instant::now(),
             pending: VecDeque::new(), commands: HashMap::new(), order: VecDeque::new(), changes: VecDeque::new() });
         inner.revision += 1;
         drop(inner); self.changed.notify_waiters();
@@ -139,6 +146,16 @@ impl Hub {
         inner.records.get_mut(id).map(|r| r.pending.drain(..).collect()).unwrap_or_default()
     }
 
+    pub fn suspend(&self, id: &str) -> Result<(),String> {
+        let mut inner = self.inner.lock().unwrap();
+        let record = inner.records.get_mut(id).ok_or("会话已结束")?;
+        if record.session.state=="exited" { return Err("会话已结束".into()); }
+        Self::cancel_pending(record,"原生会话正在切换，请等待同步完成");
+        record.suspended=true;
+        record.session.state="connecting".into(); record.session.seq+=1; record.changes.clear(); inner.revision+=1;
+        drop(inner); self.changed.notify_waiters(); Ok(())
+    }
+
     /// Claude 的阻塞回答由等待 hook 独占消费，普通定时轮询只消费其他命令。
     pub fn bridge_commands(&self, id: &str) -> Vec<Command> {
         let mut inner = self.inner.lock().unwrap();
@@ -160,6 +177,7 @@ impl Hub {
         let mut inner = self.inner.lock().unwrap();
         let record = inner.records.get_mut(&command.runtime_id).ok_or("会话已结束")?;
         let s = &record.session;
+        if record.suspended { return Err("原生会话正在切换，请等待同步完成".into()); }
         if s.generation != command.generation || s.session_id != command.session_id { return Err("会话已替换，请刷新".into()); }
         if remote && (!s.shared || !s.allow_control) { return Err("电脑端尚未允许操作此会话".into()); }
         if command.id.is_empty() || command.id.len() > 100 { return Err("无效的操作标识".into()); }
@@ -232,11 +250,21 @@ impl Hub {
     }
 
     pub fn apply(&self, id: &str, session_id: &str, events: Vec<Event>) -> Result<(), String> {
+        self.apply_checked(id,session_id,None,events)
+    }
+
+    pub fn apply_bridge(&self, id: &str, session_id: &str, previous: Option<&str>, events: Vec<Event>) -> Result<(),String> {
+        self.apply_checked(id,session_id,Some(previous.unwrap_or(session_id)),events)
+    }
+
+    fn apply_checked(&self, id: &str, session_id: &str, previous: Option<&str>, events: Vec<Event>) -> Result<(),String> {
         let mut inner = self.inner.lock().unwrap();
         let record = inner.records.get_mut(id).ok_or("会话已结束")?;
         if record.session.state=="exited"{return Err("Agent 已结束，拒绝迟到事件".into())}
+        if record.suspended && !events.iter().any(|event|matches!(event,Event::Ready{..}|Event::Error{..}|Event::Result{..})) { return Err("原生会话正在切换".into()); }
         if events.iter().any(|e| matches!(e, Event::Ready { session_id: id, .. } if id != session_id)) { return Err("会话身份不匹配".into()); }
         let changed_session = events.iter().any(|e| matches!(e, Event::Ready { session_id: new, .. } if new != &record.session.session_id));
+        if changed_session && !record.session.session_id.is_empty() && previous.is_some_and(|previous|previous!=record.session.session_id) { return Err("原生会话已切换，拒绝旧快照".into()); }
         if !changed_session && !record.session.session_id.is_empty() && record.session.session_id != session_id { return Err("旧会话事件".into()); }
         // 先验证整个批次，拒绝时不能留下部分应用但游标未前进的状态。
         for event in &events{
@@ -259,12 +287,17 @@ impl Hub {
             };
             if serde_json::to_vec(value).map_or(true,|v|v.len()>limit){return Err("Agent 事件过长".into())}
         }
-        if changed_session { Self::cancel_pending(record, "原生会话已切换"); record.changes.clear(); }
+        if changed_session {
+            Self::cancel_pending(record, "原生会话已切换");
+            for (_,receipt,_) in record.commands.values_mut() { if receipt.status=="dispatching" { receipt.status="rejected".into(); receipt.message=Some("原生会话已切换，请核对原生执行结果".into()); } }
+            record.changes.clear();
+        }
         let changes = events.clone();
         for event in events {
             let s = &mut record.session;
             match event {
                 Event::Ready { session_id, model, models, capabilities } => {
+                    record.suspended=false;
                     if s.session_id != session_id { s.permissions=json!({}); s.items.clear(); s.approvals.clear(); s.interactions.clear(); s.tasks.clear(); s.turns.clear(); s.notices.clear(); s.metadata=json!({}); s.queued_inputs.clear(); s.activity=json!({}); s.turn_id.clear(); }
                     let can_end=s.capabilities.end;
                     s.session_id = session_id; s.model = model; s.models = models; s.capabilities = capabilities;
@@ -272,6 +305,7 @@ impl Hub {
                     s.state = if s.activity["kind"]=="blocked"{"blocked"}else{"idle"}.into(); s.error = None; s.settings_revision += 1;
                 }
                 Event::State { state, turn_id } => {
+                    if record.suspended { continue; }
                     if !["idle","running","waiting","offline","exited","retrying","failed","interrupted","blocked"].contains(&state.as_str()) { continue; }
                     if state == "running" { s.error = None; }
                     s.state = if state=="running"&&s.interactions.iter().any(|i|i.blocking&&i.agent_id.is_empty()){"waiting".into()}else{state};
@@ -394,7 +428,7 @@ impl Hub {
         if command.runtime_id != runtime || serde_json::to_value(original).ok() != serde_json::to_value(command).ok() { return Err("操作内容不匹配".into()); }
         let session = &record.session;
         let validation=Self::validate_action(&record.session,&command.action).err();
-        let reason = if let Some(reason)=validation.as_deref(){Some(reason)} else if original.session_id != session.session_id || original.generation != session.generation {
+        let reason = if record.suspended { Some("原生会话正在切换，请等待同步完成") } else if let Some(reason)=validation.as_deref(){Some(reason)} else if original.session_id != session.session_id || original.generation != session.generation {
             Some("网页操作权限已撤销")
         } else if *remote && (!session.shared || !session.allow_control) {
             Some("网页操作权限已撤销")
@@ -520,6 +554,22 @@ pub type SharedHub = Arc<Hub>;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bridge_session_replacement_is_atomic_and_late_snapshots_cannot_restore_old_identity() {
+        let(hub,id,_)=ready();hub.share(&id,2,true,true).unwrap();
+        let pending=command(&id);hub.submit(pending.clone(),true).unwrap();
+        let mut dispatching=command(&id);dispatching.id="claimed".into();hub.submit(dispatching.clone(),true).unwrap();hub.claim(&id,&dispatching).unwrap();
+        let ready=|session:&str|Event::Ready{session_id:session.into(),model:"mock".into(),models:vec![],capabilities:Capabilities{send:true,..Default::default()}};
+        hub.apply_bridge(&id,"replacement",Some("native"),vec![ready("replacement")]).unwrap();
+        let current=hub.snapshot(&id,true).unwrap();assert!(current.shared&&current.allow_control);assert_eq!(current.session_id,"replacement");assert!(current.items.is_empty());
+        for command_id in [&pending.id,&dispatching.id] { assert_eq!(hub.receipt(&id,command_id,true).unwrap().status,"rejected"); }
+        assert!(hub.claim(&id,&pending).is_err());assert!(hub.commands(&id).is_empty());
+        assert!(hub.apply_bridge(&id,"native",Some(""),vec![ready("native")]).is_err());
+        assert_eq!(hub.snapshot(&id,false).unwrap().session_id,"replacement");
+        assert!(hub.apply_bridge(&id,"native",None,vec![ready("native")]).is_err());
+        hub.apply_bridge(&id,"native",Some("replacement"),vec![ready("native")]).unwrap();
+        hub.suspend(&id).unwrap();let mut next=command(&id);next.id="switching".into();assert!(hub.submit(next,true).is_err());
+    }
     #[test]
     fn confirmed_web_answers_leave_a_result_but_never_echo_secret_fields() {
         for secret in [false,true] {

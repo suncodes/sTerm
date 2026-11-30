@@ -12,6 +12,9 @@
 
 ## 当前实施结果
 
+- 2026-11-30 会话恢复修复：Codex 每终端认证代理跟随 /new、/resume 和普通 /fork 的成功结果，命令按当前原生身份派发；Claude 补齐 classic.SessionStart、后台原生身份检测及异步结果代际校验。切换期间取消旧网页操作，快照和草稿按原生身份隔离。
+- 同批修复长历史恢复：Codex 消费原生分页游标至有限快照上限，Claude 截断过大工具数据后保留最新历史，展示加载范围和读取错误。完整历史继续由原生 CLI 保存，网页向前分页尚未实现。
+- 新增 SessionsOnly 隔离联调，实际经过 Codex /new 与选择器 /resume、Claude /clear 与 /resume，再从 Chrome 发送输入并核对当前 TUI；同时检查同目录另一终端身份和内容不受影响。安装版进程与配置不参与验证。
 - P0–P4 的本地共享主链已落地：原生 ConPTY + Claude Mod / Codex app-server + 结构化网页。
 - 2026-11-28：按确认后的交互调整为终端与 Agent 同时分享；异步问题与阻塞问题均默认展开，不因 Agent 继续执行或正常回合结束自动收起。队列展示与语义保留。双通道权限、真实 TerminalSession 接管/归还方法及 Chrome 卡片生命周期回归通过；详细记录见 agent-rendering-development-plan.md。
 - 已使用两个 Claude、两个 Codex 验证独立路由；多个 Codex thread 共用一个认证 loopback app-server，Claude 共用一个本地桥接端口。

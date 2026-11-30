@@ -1,4 +1,4 @@
-param([string]$ChromePath, [string]$Python="python", [switch]$KeepArtifacts, [switch]$FocusInteractions, [switch]$BackgroundOnly, [switch]$SafetyOnly, [switch]$AccessOnly)
+param([string]$ChromePath, [string]$Python="python", [switch]$KeepArtifacts, [switch]$FocusInteractions, [switch]$BackgroundOnly, [switch]$SafetyOnly, [switch]$AccessOnly, [switch]$SessionsOnly)
 $ErrorActionPreference="Stop"
 if($PSVersionTable.PSVersion.Major -lt 7){throw "请使用 PowerShell 7 (pwsh) 运行隔离验证。"}
 $workspace=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot ".."))
@@ -93,7 +93,7 @@ screen_reader_detection_done = true
     }finally{Pop-Location}
     $values=$baseEnv.Clone()
     $values.STERM_DEV_DATA_DIR="$task/appdata";$values.STERM_DEV_PROBE="1"
-    if($AccessOnly){$values.STERM_DEV_CAPTURE_TERMINAL="1"}
+    $values.STERM_DEV_CAPTURE_TERMINAL="1"
     $values.CODEX_HOME="$task/codex";$values.CLAUDE_CONFIG_DIR="$task/claude"
     $values.CLAUDE_CODE_TMPDIR="$task/temp/claude"
     $values.ANTHROPIC_BASE_URL=$endpoint;$values.ANTHROPIC_API_KEY="sk-ant-sterm-mod-isolated-placeholder"
@@ -118,6 +118,7 @@ screen_reader_detection_done = true
         if($FocusInteractions){$browserArgs+="--focus-interactions"}
         if($BackgroundOnly){$browserArgs+="--background-only"}
         if($SafetyOnly){$browserArgs+="--safety-only"}
+        if($SessionsOnly){$browserArgs+="--sessions-only"}
         & $Python @browserArgs
         if($LASTEXITCODE){throw "Chrome Agent 集成验证失败。"}
     }

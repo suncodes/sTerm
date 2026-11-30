@@ -53,6 +53,8 @@ try:
   deadline=time.monotonic()+25
   while not snapshot(row["runtimeId"])["sessionId"] and time.monotonic()<deadline:time.sleep(.2)
   assert snapshot(row["runtimeId"])["sessionId"],"CLI 尚未通过首次启动/信任流程"
+ from test_agent_sessions import prepare_codex
+ for tab in (901,903):prepare_codex(drive,ROOT,tab)
  native(900,"LOCAL_ONE")
  settled(claude["runtimeId"])
  pair=drive({"action":"pair","origin":endpoint})["url"].replace("/#pair=","/agent.html#pair=")
@@ -74,6 +76,10 @@ try:
  browser.until('document.querySelector("#agent-messages").textContent.includes("LOCAL_ONE")')
  browser.until('!document.querySelector("#agent-draft").disabled')
  print("PASS Chrome real sTerm Agent page with four shared agents",flush=True)
+ if "--sessions-only" in sys.argv:
+  from test_agent_sessions import verify_sessions
+  verify_sessions(browser,drive,ROOT,prompt,native,settled,rows)
+  sys.exit(0)
  if "--safety-only" in sys.argv:
   browser.evaluate("document.querySelector('[data-runtime="+json.dumps(codex["runtimeId"])+"]').click();true")
   browser.until('!document.querySelector("#agent-draft").disabled')
@@ -174,7 +180,7 @@ try:
   assert browser.evaluate('document.querySelector("#sheet-layer").hidden'),"ordinary question opened a modal"
   browser.evaluate('document.querySelector("[data-collapse-interaction]").click();document.querySelector("[data-interaction-open]").click();true')
   assert browser.evaluate('document.querySelectorAll("input[name=q0]")[1].checked'),"panel destroyed draft"
-  browser.evaluate('document.querySelector("#interaction-form").requestSubmit();true')
+  browser.evaluate('document.querySelector(\'[data-question-nav="1"]\').click();document.querySelector("#interaction-form").requestSubmit();true')
   browser.until('!document.querySelector(".interaction-prompt")')
   settled(claude["runtimeId"])
   requests=json.loads((ROOT/"mock-requests.json").read_text(encoding="utf8"))
@@ -190,7 +196,7 @@ try:
   prompt("LONG_WEB")
   browser.until('!document.querySelector("#agent-stop").disabled')
   browser.until('document.querySelector("#agent-state").textContent==="运行中"')
-  browser.until('document.querySelector(".agent-item-assistant:last-child")?.textContent.includes("STERM_CLAUDE_A") && !document.querySelector(".agent-item-assistant:last-child")?.textContent.includes("STERM_CLAUDE_B")')
+  browser.until('(()=>{const last=[...document.querySelectorAll(".agent-item-assistant")].at(-1);return last?.textContent.includes("STERM_CLAUDE_A")&&!last.textContent.includes("STERM_CLAUDE_B");})()')
   time.sleep(.7)
   browser.evaluate('document.querySelector("#agent-stop").click();true')
   browser.until('["空闲","已中断"].includes(document.querySelector("#agent-state").textContent)')
@@ -329,7 +335,7 @@ try:
   urllib.request.urlopen(json.loads((ROOT/"mock-endpoint.json").read_text())["endpoint"]+"/hold/reset").read()
   prompt("LONG_CODEX")
   browser.until('!document.querySelector("#agent-stop").disabled')
-  browser.until('document.querySelector(".agent-item-assistant:last-child")?.textContent.includes("STERM_CODEX_A") && !document.querySelector(".agent-item-assistant:last-child")?.textContent.includes("STERM_CODEX_B")')
+  browser.until('(()=>{const last=[...document.querySelectorAll(".agent-item-assistant")].at(-1);return last?.textContent.includes("STERM_CODEX_A")&&!last.textContent.includes("STERM_CODEX_B");})()')
   browser.evaluate('document.querySelector("#agent-stop").click();true')
   browser.until('["空闲","已中断"].includes(document.querySelector("#agent-state").textContent)')
   urllib.request.urlopen(json.loads((ROOT/"mock-endpoint.json").read_text())["endpoint"]+"/hold/release").read()
@@ -466,7 +472,7 @@ try:
  urllib.request.urlopen(json.loads((ROOT/"mock-endpoint.json").read_text())["endpoint"]+"/hold/reset").read()
  prompt("LONG_END_CODEX")
  browser.until('document.querySelector("#agent-state").textContent==="运行中"')
- browser.until('document.querySelector(".agent-item-assistant:last-child")?.textContent.includes("STERM_CODEX_A") && !document.querySelector(".agent-item-assistant:last-child")?.textContent.includes("STERM_CODEX_B")')
+ browser.until('(()=>{const last=[...document.querySelectorAll(".agent-item-assistant")].at(-1);return last?.textContent.includes("STERM_CODEX_A")&&!last.textContent.includes("STERM_CODEX_B");})()')
  before_items=snapshot(ended["runtimeId"])["items"]
  assert snapshot(ended["runtimeId"])["capabilities"]["end"],"Agent process not registered as owned"
  browser.evaluate('document.querySelector("[data-open=more]").click();document.querySelector("[data-open=end-confirm]").click();true')
@@ -503,7 +509,7 @@ try:
  urllib.request.urlopen(json.loads((ROOT/"mock-endpoint.json").read_text())["endpoint"]+"/hold/reset").read()
  prompt("LONG_CLOSE_CODEX")
  browser.until('document.querySelector("#agent-state").textContent==="运行中"')
- browser.until('document.querySelector(".agent-item-assistant:last-child")?.textContent.includes("STERM_CODEX_A") && !document.querySelector(".agent-item-assistant:last-child")?.textContent.includes("STERM_CODEX_B")')
+ browser.until('(()=>{const last=[...document.querySelectorAll(".agent-item-assistant")].at(-1);return last?.textContent.includes("STERM_CODEX_A")&&!last.textContent.includes("STERM_CODEX_B");})()')
  thread=snapshot(restarted["runtimeId"])["sessionId"]
  drive({"action":"close","tab":903})
  deadline=time.monotonic()+4

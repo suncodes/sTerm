@@ -15,6 +15,7 @@ pub struct Client {
     bindings: Arc<Mutex<HashMap<String, (String, String)>>>,
     approvals: Arc<Mutex<HashMap<String, PendingApproval>>>,
     seen_async: Mutex<HashSet<String>>,
+    gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     hub: SharedHub,
 }
 
@@ -59,7 +60,7 @@ impl Client {
         let (socket, _) = tokio_tungstenite::connect_async(request).await.map_err(|e| e.to_string())?;
         let (mut writer, mut reader) = socket.split();
         let (tx, mut rx) = mpsc::channel::<Value>(128);
-        let client = Arc::new(Self { tx, waiters: Default::default(), next: AtomicU64::new(1), bindings: Default::default(), approvals: Default::default(), seen_async: Default::default(), hub });
+        let client = Arc::new(Self { tx, waiters: Default::default(), next: AtomicU64::new(1), bindings: Default::default(), approvals: Default::default(), seen_async: Default::default(), gates: Default::default(), hub });
         let weak = Arc::downgrade(&client);
         let endpoint = endpoint.to_string(); let token = token.to_string();
         tokio::spawn(async move {
@@ -114,7 +115,9 @@ impl Client {
                             if client.initialize().await.is_err() { return; }
                             let bindings = client.bindings.lock().unwrap().clone();
                             for (thread, (runtime, root)) in bindings {
+                                let gate = client.gate(&runtime); let _guard = gate.lock().await;
                                 if !client.hub.is_alive(&runtime) { continue; }
+                                if !client.is_current(&runtime,&root) { continue; }
                                 match client.call("thread/resume", json!({"threadId":thread,"excludeTurns":true})).await {
                                     Ok(response) => { if thread==root { let _ = client.hydrate(&runtime, &thread, &response).await; } else { client.refresh_child(&runtime,&root,&thread).await; } }
                                     Err(message) => { let _ = client.hub.apply(&runtime, &root, vec![Event::Error { message }]); }
@@ -153,17 +156,22 @@ impl Client {
     }
 
     pub async fn bind(self: &Arc<Self>, runtime: &str, thread: &str, response: &Value) -> Result<(), String> {
+        self.gates.lock().unwrap().insert(runtime.into(),Arc::new(tokio::sync::Mutex::new(())));
         self.bindings.lock().unwrap().insert(thread.into(), (runtime.into(), thread.into()));
         self.hydrate(runtime, thread, response).await?;
-        let client = self.clone(); let runtime = runtime.to_string(); let thread = thread.to_string();
+        let client = self.clone(); let runtime = runtime.to_string();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(150));
             while client.hub.is_alive(&runtime) {
                 interval.tick().await;
                 for command in client.hub.commands(&runtime) {
-                    let adapter = client.clone(); let thread = thread.clone(); let runtime = runtime.clone();
+                    let adapter = client.clone(); let runtime = runtime.clone();
                     let is_approval = matches!(command.action, Action::RespondApproval { .. } | Action::RespondInteraction { .. });
                     let dispatch = async move {
+                        let gate = adapter.gate(&runtime); let guard = gate.lock().await;
+                        let native_approval = match &command.action { Action::RespondInteraction{request_id,..} => adapter.hub.snapshot(&runtime,false).is_ok_and(|session|session.interactions.iter().any(|interaction|interaction.id==*request_id&&interaction.kind!="asyncQuestion")), Action::RespondApproval{..}=>true, _=>false };
+                        let _guard = if native_approval { drop(guard); None } else { Some(guard) };
+                        let thread = command.session_id.clone();
                         let result = adapter.execute(&thread, &command).await;
                         let message = match result.as_ref() {
                             Ok(()) if is_approval => Some("原生 Agent 已处理回答".into()),
@@ -178,21 +186,75 @@ impl Client {
             }
             // TUI 退出或标签关闭后，释放共用后端中的对应回合与订阅。
             // 保留网页历史不代表 Agent 仍存活，不能让后台继续执行。
-            if client.release_thread(&thread).await.is_err() {
-                crate::diagnostics::record(&format!("agent_runtime codex_cleanup_failed runtime={runtime}"));
+            let threads:Vec<_>=client.bindings.lock().unwrap().iter().filter(|(_, (owner,_))|owner==&runtime).map(|(id,_)|id.clone()).collect();
+            for thread in threads {
+                let _=client.release_thread(&thread).await;
+                client.forget(&thread);
             }
-            let children:Vec<_>=client.bindings.lock().unwrap().iter().filter(|(id,(_,root))|root==&thread&&*id!=&thread).map(|(id,_)|id.clone()).collect();
-            for child in children {
-                let _=client.release_thread(&child).await;
-                client.bindings.lock().unwrap().remove(&child);
-                client.seen_async.lock().unwrap().retain(|key|!key.starts_with(&format!("{child}:")));
-                client.approvals.lock().unwrap().retain(|id,_|!id.starts_with(&format!("{child}:")));
-            }
-            client.bindings.lock().unwrap().remove(&thread);
-            client.seen_async.lock().unwrap().retain(|key|!key.starts_with(&format!("{thread}:")));
-            client.approvals.lock().unwrap().retain(|id, _| !id.starts_with(&format!("{thread}:")));
+            client.gates.lock().unwrap().remove(&runtime);
         });
         Ok(())
+    }
+
+    fn gate(&self, runtime: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.gates.lock().unwrap().entry(runtime.into()).or_default().clone()
+    }
+
+    pub fn is_current(&self, runtime: &str, thread: &str) -> bool {
+        !thread.is_empty() && self.hub.snapshot(runtime,false).is_ok_and(|session|session.session_id==thread)
+    }
+
+    pub fn needs_sync(&self, runtime: &str) -> bool {
+        self.hub.snapshot(runtime,false).is_ok_and(|session|["connecting","offline"].contains(&session.state.as_str()))
+    }
+
+    pub fn owned_elsewhere(&self, runtime: &str, thread: &str) -> bool {
+        self.bindings.lock().unwrap().get(thread).is_some_and(|(owner,_)|owner!=runtime)
+    }
+
+    fn forget(&self, thread: &str) {
+        self.bindings.lock().unwrap().remove(thread);
+        self.seen_async.lock().unwrap().retain(|key|!key.starts_with(&format!("{thread}:")));
+        self.approvals.lock().unwrap().retain(|key,_|!key.starts_with(&format!("{thread}:")));
+    }
+
+    pub async fn pause(&self, runtime: &str) {
+        let gate = self.gate(runtime); let _guard = gate.lock().await;
+        let _ = self.hub.suspend(runtime);
+    }
+
+    pub fn binding_error(&self, runtime: &str, message: String) {
+        if let Ok(session)=self.hub.snapshot(runtime,false) {
+            let _=self.hub.suspend(runtime);
+            let _=self.hub.apply(runtime,&session.session_id,vec![Event::Error{message:format!("会话同步失败：{message}；请在终端重新选择会话后重试")}]);
+        }
+    }
+
+    pub async fn switch(&self, runtime: &str, response: &Value, persist: bool) -> Result<(),String> {
+        let thread = response["thread"]["id"].as_str().ok_or("Codex 没有返回当前会话标识")?;
+        let gate = self.gate(runtime); let _guard = gate.lock().await;
+        if !self.hub.is_alive(runtime) { return Err("终端已结束".into()); }
+        let previous:Vec<_> = {
+            let mut bindings=self.bindings.lock().unwrap();
+            if bindings.get(thread).is_some_and(|(owner,_)|owner!=runtime) { return Err("此会话已在其他终端运行".into()); }
+            let previous=bindings.iter().filter(|(_, (owner,_))|owner==runtime).map(|(id,_)|id.clone()).collect();
+            bindings.retain(|_,(owner,_)|owner!=runtime);
+            bindings.insert(thread.into(),(runtime.into(),thread.into()));
+            previous
+        };
+        for old in &previous {
+            self.seen_async.lock().unwrap().retain(|key|!key.starts_with(&format!("{old}:")));
+            self.approvals.lock().unwrap().retain(|key,_|!key.starts_with(&format!("{old}:")));
+        }
+        self.hub.apply(runtime,thread,vec![Event::Ready{session_id:thread.into(),model:String::new(),models:vec![],capabilities:Capabilities::default()}])?;
+        self.hub.suspend(runtime)?;
+        for old in previous.into_iter().filter(|old|old!=thread) { let _ = self.call("thread/unsubscribe",json!({"threadId":old})).await; }
+        if persist { self.call("thread/name/set",json!({"threadId":thread,"name":response["thread"]["name"].as_str().unwrap_or("sTerm Agent")})).await?; }
+        let loaded = self.call("thread/resume",json!({"threadId":thread,"excludeTurns":true})).await;
+        match loaded {
+            Ok(response) => self.hydrate(runtime,thread,&response).await,
+            Err(message) => { let _=self.hub.apply(runtime,thread,vec![Event::Error{message:message.clone()}]); Err(message) }
+        }
     }
 
     async fn continue_blocked(&self, thread:&str, command:&Command, turn:&str, review:&str)->Result<(),String> {
@@ -236,6 +298,9 @@ impl Client {
             model: response["model"].as_str().unwrap_or_default().into(), models,
             capabilities: Capabilities { send: true, stop: true, models: true, plan: false, policy: true, approvals: true, end: false, queue: true } },
             Event::Settings { model: None, policy: Some(format!("{} · {}", response["sandbox"]["type"].as_str().unwrap_or_default(), response["approvalPolicy"].as_str().unwrap_or_default())) }])?;
+        let cwd=response["cwd"].as_str().or(response["thread"]["cwd"].as_str()).map(str::to_string).unwrap_or_else(||self.hub.snapshot(runtime,false).map(|session|session.cwd).unwrap_or_default());
+        let title=response["thread"]["name"].as_str().map(str::to_string).unwrap_or_else(||format!("codex · {}",std::path::Path::new(&cwd).file_name().unwrap_or_default().to_string_lossy()));
+        let _=self.hub.apply(runtime,thread,vec![Event::Metadata{value:json!({"title":title,"cwd":cwd})}]);
         self.load_permissions(runtime,thread,response).await;
         self.refresh_queue(runtime,thread).await;
         self.refresh(runtime, thread).await;
@@ -252,6 +317,7 @@ impl Client {
         Ok(())
     }
     async fn execute(&self, thread: &str, command: &Command) -> Result<(), String> {
+        if thread != command.session_id || !self.is_current(&command.runtime_id,thread) { return Err("原生会话已切换，操作已取消".into()); }
         self.hub.claim(&command.runtime_id, command)?;
         match &command.action {
             Action::SendText { text } => { self.call("turn/start", json!({"threadId":thread,"input":[{"type":"text","text":text}]})).await?; }
@@ -310,17 +376,41 @@ impl Client {
         Err("原生 Agent 尚未确认设置变化，请核对终端".into())
     }
     async fn refresh(&self, runtime: &str, thread: &str) {
-        if let Ok(history) = self.call("thread/items/list", json!({"threadId":thread,"limit":300,"sortDirection":"desc"})).await {
-            let mut rows: Vec<_> = history["data"].as_array().into_iter().flatten().filter_map(|entry| item(&entry["item"], entry["turnId"].as_str().unwrap_or_default())).collect();
+        let before = self.hub.snapshot(runtime,false).map(|session|session.items).unwrap_or_default();
+        let mut entries = Vec::new(); let mut cursor = Value::Null;
+        let mut cursors = HashSet::new();
+        loop {
+            let history = match self.call("thread/items/list", json!({"threadId":thread,"limit":200,"sortDirection":"desc","cursor":cursor})).await {
+                Ok(history) => history,
+                Err(message) => { let _ = self.hub.apply(runtime,thread,vec![Event::Error{message:format!("历史记录加载失败：{message}")}]); return; }
+            };
+            entries.extend(history["data"].as_array().into_iter().flatten().cloned());
+            cursor = history["nextCursor"].clone();
+            if cursor.is_null() || entries.len()>=800 || !cursors.insert(cursor.to_string()) { break; }
+        }
+        let has_more = !cursor.is_null();
+        entries.truncate(800);
+        {
+            let mut rows: Vec<_> = entries.iter().filter_map(|entry| item(&entry["item"], entry["turnId"].as_str().unwrap_or_default())).collect();
             rows.reverse();
+            if let Ok(session) = self.hub.snapshot(runtime,false) {
+                if session.session_id != thread { return; }
+                for current in session.items.into_iter().filter(|item|item.agent_id.is_empty()) {
+                    if before.iter().find(|item|item.id==current.id).is_none_or(|previous|serde_json::to_value(previous).ok()!=serde_json::to_value(&current).ok()) {
+                        if let Some(index)=rows.iter().position(|item|item.id==current.id) { rows[index]=current; } else { rows.push(current); }
+                    }
+                }
+            }
+            if rows.len()>800 { rows.drain(..rows.len()-800); }
             let mut resolved=rows.iter().filter_map(super::presentation::command_task).map(|task|Event::Task{task}).collect::<Vec<_>>();
-            let _ = self.hub.apply(runtime, thread, vec![Event::Items { items: rows }]);
-            for entry in history["data"].as_array().into_iter().flatten(){
+            let loaded = rows.len();
+            let _ = self.hub.apply(runtime, thread, vec![Event::Items { items: rows },Event::Metadata{value:json!({"history":{"loaded":loaded,"hasMore":has_more,"status":"ready"}})}]);
+            for entry in &entries {
                 if entry["item"]["type"]=="agentMessage"&&entry["item"]["delivery"]=="async" {self.async_questions(thread,entry["turnId"].as_str().unwrap_or_default(),"",&entry["item"],&mut resolved);}
             }
             if !resolved.is_empty(){let _=self.hub.apply(runtime,thread,resolved);}
             let mut resolved=vec![];
-            for entry in history["data"].as_array().into_iter().flatten(){if entry["item"]["type"]=="userMessage"{self.resolve_async_answers(thread,&entry["item"],&mut resolved);}}
+            for entry in &entries {if entry["item"]["type"]=="userMessage"{self.resolve_async_answers(thread,&entry["item"],&mut resolved);}}
             if !resolved.is_empty(){let _=self.hub.apply(runtime,thread,resolved);}
         }
     }
@@ -544,7 +634,7 @@ impl Client {
             let mut error=None;
             // 创建广播可早于子线程元数据落盘；只重试明确的短暂空记录，保持来源绑定接收期间事件。
             for attempt in 0..35{
-                if !client.hub.is_alive(&runtime){return;}
+                if !client.hub.is_alive(&runtime)||!client.is_current(&runtime,&root){return;}
                 match client.call("thread/resume",json!({"threadId":child,"excludeTurns":true})).await{
                     Ok(response)=>{
                         error=None;
@@ -637,12 +727,94 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn history_follows_cursors_retains_latest_records_and_surfaces_failures() {
+        let(client,mut rx,runtime)=fixture();
+        let worker=client.clone();let owner=runtime.clone();let refresh=tokio::spawn(async move{worker.refresh(&owner,"root").await});
+        for page in 0..4 {
+            let wire=rx.recv().await.unwrap();assert_eq!(wire["method"],"thread/items/list");
+            assert_eq!(wire["params"]["cursor"],if page==0{Value::Null}else{json!(page.to_string())});
+            let entries=(0..200).map(|index|{let offset=999-page*200-index;json!({"turnId":"turn","item":{"id":format!("item-{offset}"),"type":"agentMessage","text":format!("history-{offset}")}})}).collect::<Vec<_>>();
+            client.waiters.lock().unwrap().remove(&wire["id"].as_u64().unwrap()).unwrap().send(Ok(json!({"data":entries,"nextCursor":(page+1).to_string()}))).unwrap();
+        }
+        refresh.await.unwrap();let session=client.hub.snapshot(&runtime,false).unwrap();assert_eq!(session.items.len(),800);assert_eq!(session.items[0].text,"history-200");assert_eq!(session.items[799].text,"history-999");assert_eq!(session.metadata["history"]["hasMore"],true);assert!(rx.try_recv().is_err());
+        let worker=client.clone();let owner=runtime.clone();let refresh=tokio::spawn(async move{worker.refresh(&owner,"root").await});
+        let wire=rx.recv().await.unwrap();client.waiters.lock().unwrap().remove(&wire["id"].as_u64().unwrap()).unwrap().send(Err("history unavailable".into())).unwrap();
+        refresh.await.unwrap();let session=client.hub.snapshot(&runtime,false).unwrap();assert_eq!(session.items.len(),800);assert!(session.error.unwrap().contains("历史记录加载失败"));
+    }
+
+    #[tokio::test]
+    async fn native_resume_and_new_rebind_web_input_without_crossing_other_terminals() {
+        let hub=Arc::new(super::super::hub::Hub::default());let(runtime,token)=hub.register("codex",1,2,"D:/isolated".into());
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let endpoint=format!("ws://{}",listener.local_addr().unwrap());
+        let observed=Arc::new(Mutex::new(Vec::<Value>::new()));let requests=observed.clone();
+        tokio::spawn(async move {
+            while let Ok((socket,_))=listener.accept().await {
+                let requests=requests.clone();
+                tokio::spawn(async move {
+                    let mut socket=tokio_tungstenite::accept_async(socket).await.unwrap();
+                    while let Some(Ok(Message::Text(text)))=socket.next().await {
+                        let request:Value=serde_json::from_str(&text).unwrap();requests.lock().unwrap().push(request.clone());
+                        if request.get("id").is_none(){continue;}
+                        let thread=request["params"]["threadId"].as_str().unwrap_or("new-thread");
+                        if thread=="missing" {
+                            let _=socket.send(Message::Text(json!({"id":request["id"],"error":{"code":-32600,"message":"missing session"}}).to_string().into())).await;
+                            continue;
+                        }
+                        let response=match request["method"].as_str().unwrap_or_default(){
+                            "thread/resume"|"thread/start"|"thread/fork"=>json!({"thread":{"id":if request["method"]=="thread/fork"{"forked"}else{thread},"path":"D:/isolated/history","cwd":"D:/isolated"},"model":"mock","cwd":"D:/isolated"}),
+                            "thread/items/list"=>json!({"data":[{"turnId":"turn","item":{"id":format!("{thread}-history"),"type":"userMessage","content":[{"text":format!("history for {thread}")}]}}]}),
+                            _=>json!({"data":[]}),
+                        };
+                        if socket.send(Message::Text(json!({"id":request["id"],"result":response}).to_string().into())).await.is_err(){break;}
+                    }
+                });
+            }
+        });
+        let client=Client::connect(&endpoint,"upstream-token",hub.clone()).await.unwrap();
+        client.bind(&runtime,"original",&json!({"model":"mock"})).await.unwrap();hub.share(&runtime,2,true,true).unwrap();
+        let(other,other_token)=hub.register("codex",2,2,"D:/isolated".into());client.bind(&other,"other-thread",&json!({"model":"mock"})).await.unwrap();
+        let endpoint=super::super::codex_proxy::start(&runtime,&endpoint,"upstream-token",client.clone(),hub.clone()).await.unwrap();
+        for (bearer,origin) in [(&other_token,None),(&token,Some("http://foreign.example"))] {
+            let mut request=endpoint.as_str().into_client_request().unwrap();request.headers_mut().insert("authorization",HeaderValue::from_str(&format!("Bearer {bearer}")).unwrap());
+            if let Some(origin)=origin{request.headers_mut().insert("origin",HeaderValue::from_str(origin).unwrap());}
+            assert!(tokio_tungstenite::connect_async(request).await.is_err());
+        }
+        let mut request=endpoint.into_client_request().unwrap();request.headers_mut().insert("authorization",HeaderValue::from_str(&format!("Bearer {token}")).unwrap());
+        let(mut native,_)=tokio_tungstenite::connect_async(request).await.unwrap();
+        for (index,method,target) in [(1,"thread/read","preview"),(2,"thread/resume","resumed"),(3,"thread/start","new-thread")] {
+            native.send(Message::Text(json!({"id":index,"method":method,"params":{"threadId":target}}).to_string().into())).await.unwrap();
+            let message=tokio::time::timeout(std::time::Duration::from_secs(3),native.next()).await.unwrap().unwrap().unwrap();
+            let response:Value=serde_json::from_str(message.to_text().unwrap()).unwrap();assert!(response.get("error").is_none(),"{response}");
+            if method=="thread/read"{assert_eq!(hub.snapshot(&runtime,false).unwrap().session_id,"original");continue;}
+            let current=hub.snapshot(&runtime,true).unwrap();assert_eq!(current.session_id,target);assert_eq!(current.items[0].text,format!("history for {target}"));
+            let command=Command{id:format!("web-{index}"),runtime_id:runtime.clone(),generation:2,session_id:target.into(),settings_revision:None,action:Action::SendText{text:format!("input-{index}")}};
+            hub.submit(command,true).unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(2),async{loop{if observed.lock().unwrap().iter().any(|request|request["method"]=="turn/start"&&request["params"]["threadId"]==target){break;}tokio::time::sleep(std::time::Duration::from_millis(20)).await;}}).await.unwrap();
+            assert_eq!(hub.snapshot(&other,false).unwrap().session_id,"other-thread");
+        }
+        native.send(Message::Text(json!({"id":4,"method":"thread/resume","params":{"threadId":"other-thread"}}).to_string().into())).await.unwrap();
+        let response:Value=serde_json::from_str(native.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();assert!(response.get("error").is_some());
+        assert_eq!(hub.snapshot(&runtime,false).unwrap().session_id,"new-thread");
+        native.send(Message::Text(json!({"id":5,"method":"thread/fork","params":{"threadId":"new-thread"}}).to_string().into())).await.unwrap();
+        let response:Value=serde_json::from_str(native.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();assert!(response.get("error").is_none());
+        assert_eq!(hub.snapshot(&runtime,false).unwrap().session_id,"forked");
+        native.send(Message::Text(json!({"id":6,"method":"thread/resume","params":{"threadId":"missing"}}).to_string().into())).await.unwrap();
+        let response:Value=serde_json::from_str(native.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();assert_eq!(response["error"]["message"],"missing session");
+        assert_eq!(hub.snapshot(&runtime,false).unwrap().state,"connecting");
+        native.send(Message::Text(json!({"id":7,"method":"thread/resume","params":{"threadId":"forked"}}).to_string().into())).await.unwrap();
+        let response:Value=serde_json::from_str(native.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();assert!(response.get("error").is_none());
+        assert_eq!(hub.snapshot(&runtime,false).unwrap().state,"idle");
+        let mut stale=Command{id:"stale".into(),runtime_id:runtime.clone(),generation:2,session_id:"original".into(),settings_revision:None,action:Action::SendText{text:"stale".into()}};
+        assert!(hub.submit(stale.clone(),true).is_err());stale.session_id="new-thread".into();assert!(client.execute("original",&stale).await.is_err());
+        hub.finish(&runtime);hub.finish(&other);
+    }
     fn fixture()->(Arc<Client>,mpsc::Receiver<Value>,String){
         let hub=Arc::new(super::super::hub::Hub::default());
         let(runtime,_)=hub.register("codex",1,2,"D:/isolated".into());
         hub.apply(&runtime,"root",vec![Event::Ready{session_id:"root".into(),model:"mock".into(),models:vec![],capabilities:Capabilities{send:true,approvals:true,..Default::default()}}]).unwrap();
         let(tx,rx)=mpsc::channel(32);
-        let client=Arc::new(Client{tx,waiters:Default::default(),next:AtomicU64::new(1),bindings:Default::default(),approvals:Default::default(),seen_async:Default::default(),hub});
+        let client=Arc::new(Client{tx,waiters:Default::default(),next:AtomicU64::new(1),bindings:Default::default(),approvals:Default::default(),seen_async:Default::default(),gates:Default::default(),hub});
         client.bindings.lock().unwrap().insert("root".into(),(runtime.clone(),"root".into()));
         (client,rx,runtime)
     }
