@@ -2,7 +2,7 @@
 use super::{claude_history::Transcript, codex::Client, history::{Access, Source}, protocol::*};
 use serde_json::{json, Value};
 use std::{collections::{HashMap, VecDeque}, sync::{Arc, Mutex, Weak}, time::{Duration, Instant}};
-use tokio::sync::Notify;
+use tokio::sync::{mpsc, Notify};
 
 const MAX_ITEMS: usize = 800;
 const MAX_TEXT: usize = 64 * 1024;
@@ -24,10 +24,24 @@ pub struct Record {
 }
 
 #[derive(Default)]
-struct Inner { records: HashMap<String, Record>, revision: u64 }
+struct Inner {
+    records: HashMap<String, Record>,
+    revision: u64,
+    turn_starts: Option<mpsc::UnboundedSender<TurnStart>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TurnStart {
+    pub runtime_id: String,
+    pub session_id: String,
+    pub turn_id: String,
+}
 
 #[derive(Default)]
-pub struct Hub { inner: Mutex<Inner>, pub changed: Notify }
+pub struct Hub {
+    inner: Mutex<Inner>,
+    pub changed: Notify,
+}
 
 pub(super) fn clipped(text: &str, limit: usize) -> String {
     if text.len() <= limit { return text.into(); }
@@ -116,6 +130,25 @@ impl Hub {
         let mut session = record.session.clone();
         session.clock_ms = super::presentation::now_ms();
         Ok(session)
+    }
+
+    pub(crate) fn read_session<T>(&self, id: &str, read: impl FnOnce(&Session) -> T) -> Option<T> {
+        let inner = self.inner.lock().unwrap();
+        inner.records.get(id).map(|record| read(&record.session))
+    }
+
+    pub(crate) fn turn_starts(&self) -> mpsc::UnboundedReceiver<TurnStart> {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        self.inner.lock().unwrap().turn_starts = Some(sender);
+        receiver
+    }
+
+    pub(crate) fn has_live_agent(&self, tab: u32, generation: u32, agent: &str) -> bool {
+        self.inner.lock().unwrap().records.values().any(|record| {
+            let session = &record.session;
+            session.tab_id == tab && session.generation == generation
+                && session.agent == agent && session.state != "exited"
+        })
     }
 
     pub(super) fn set_codex_history(&self, id: &str, client: Weak<Client>) {
@@ -289,7 +322,8 @@ impl Hub {
 
     fn apply_checked(&self, id: &str, session_id: &str, previous: Option<&str>, events: Vec<Event>, transcript: Option<Transcript>) -> Result<(),String> {
         let mut inner = self.inner.lock().unwrap();
-        let record = inner.records.get_mut(id).ok_or("会话已结束")?;
+        let Inner { records, revision, turn_starts } = &mut *inner;
+        let record = records.get_mut(id).ok_or("会话已结束")?;
         if record.session.state=="exited"{return Err("Agent 已结束，拒绝迟到事件".into())}
         if record.suspended && !events.iter().any(|event|matches!(event,Event::Ready{..}|Event::Error{..}|Event::Result{..})) { return Err("原生会话正在切换".into()); }
         if events.iter().any(|e| matches!(e, Event::Ready { session_id: id, .. } if id != session_id)) { return Err("会话身份不匹配".into()); }
@@ -339,6 +373,8 @@ impl Hub {
             }
         }
         let changes = events.clone();
+        let sender = turn_starts.as_ref().filter(|sender| !sender.is_closed());
+        let mut starts = Vec::new();
         for event in events {
             let s = &mut record.session;
             match event {
@@ -353,6 +389,15 @@ impl Hub {
                 Event::State { state, turn_id } => {
                     if record.suspended { continue; }
                     if !["idle","running","waiting","offline","exited","retrying","failed","interrupted","blocked"].contains(&state.as_str()) { continue; }
+                    if state == "running" && !turn_id.is_empty() && s.turn_id != turn_id
+                        && !s.session_id.is_empty() && sender.is_some()
+                    {
+                        starts.push(TurnStart {
+                            runtime_id: s.runtime_id.clone(),
+                            session_id: s.session_id.clone(),
+                            turn_id: turn_id.clone(),
+                        });
+                    }
                     if state == "running" { s.error = None; }
                     s.state = if state=="running"&&s.interactions.iter().any(|i|i.blocking&&i.agent_id.is_empty()){"waiting".into()}else{state};
                     if ["offline","exited"].contains(&s.state.as_str()){Self::uncertain_tasks(s);}
@@ -447,7 +492,12 @@ impl Hub {
             bytes = bytes.saturating_sub(serde_json::to_vec(&change).map_or(0, |v| v.len()));
         }
         record.last_seen = Instant::now();
-        inner.revision += 1;
+        *revision += 1;
+        if let Some(sender) = sender {
+            for start in starts {
+                let _ = sender.send(start);
+            }
+        }
         drop(inner); self.changed.notify_waiters(); Ok(())
     }
 

@@ -112,9 +112,11 @@ async fn launch(AxumState(app):AxumState<AppHandle>,Path(id):Path<String>,Connec
     let binding=authorized(&app,&id,&headers,peer)?;
     if !["claude","codex"].contains(&request.agent.as_str())||request.args.len()>100||request.args.iter().any(|a|a.len()>32768||a.contains('\0')){return Err(failure("无效的 Agent 参数"))}
     let program=launcher::executable(&request.agent).map_err(failure)?;
-    if !enabled(&app)||app.state::<crate::remote::RemoteState>().current().is_none(){return Ok(Json(json!({"passthrough":true,"program":program})))}
+    let remote = app.state::<crate::remote::RemoteState>().current().is_some();
+    let feishu = app.state::<crate::feishu::State>().streams_progress();
+    if !enabled(&app) || !(remote || feishu) { return Ok(Json(json!({"passthrough":true,"program":program}))) }
     let options=if request.agent=="codex"{codex_options(&request.args,&request.cwd)}else if interactive_claude(&request.args){Some(Options{cwd:request.cwd.clone(),tui:request.args.clone(),settings:json!({}),..Default::default()})}else{None};
-    let Some(mut options)=options else{return Ok(Json(json!({"passthrough":true,"program":program,"message":"当前命令或参数使用原生 CLI，未接入网页 Agent 模式。"})))};
+    let Some(mut options)=options else{return Ok(Json(json!({"passthrough":true,"program":program,"message":"当前命令或参数使用原生 CLI，未启用 Agent 结构化接入。"})))};
     let state=app.state::<State>();
     if state.hub.list(false)["sessions"].as_array().is_some_and(|rows|rows.iter().any(|row|row["tabId"]==binding.tab&&row["generation"]==binding.generation&&row["state"]!="exited")){return Err(failure("此终端已有 Agent 会话"))}
     if !PathBuf::from(&options.cwd).is_absolute(){
@@ -125,7 +127,7 @@ async fn launch(AxumState(app):AxumState<AppHandle>,Path(id):Path<String>,Connec
     if !PathBuf::from(&options.cwd).is_dir(){return Err(failure("工作目录不存在"))}
     let launch=match launcher::prepare_arguments(&app,&state,binding.tab,binding.generation,&request.agent,&options.cwd,options.resume,options.resume_picker,options.settings,options.tui).await{
         Ok(launch)=>launch,
-        Err(message)=>return Ok(Json(json!({"passthrough":true,"program":program,"message":format!("Agent 网页接入未启用，继续使用原生 CLI：{message}")}))),
+        Err(message)=>return Ok(Json(json!({"passthrough":true,"program":program,"message":format!("Agent 接入未启用，继续使用原生 CLI：{message}")}))),
     };
     if !app.state::<crate::AppState>().ptys.has_generation(binding.tab,binding.generation){state.hub.remove(&launch.runtime_id);return Err(failure("终端已关闭或替换"))}
     state.shell.owned.lock().unwrap().insert(launch.runtime_id.clone(),NativeProcess{tab:binding.tab,generation:binding.generation,program:PathBuf::from(&launch.program),job:None});

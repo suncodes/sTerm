@@ -1,15 +1,16 @@
-//! 将会话完成事件发布到飞书，并接收同一话题中的文本回复。
+//! 将会话进展和完成事件发布到飞书，并接收同一话题中的文本回复。
 mod api;
+mod progress;
 mod routes;
 mod socket;
 
 use crate::{agent_turn::AgentEvent, AppState};
-use api::{Api, Identity};
+use api::{Api, ApiError, Identity};
 use routes::{Incoming, Route, Routes, SessionKey, Topic};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, SystemTime},
@@ -28,6 +29,7 @@ struct Config {
     allowed_users: Vec<String>,
     allow_all_users: bool,
     send_title: bool,
+    stream_progress: bool,
 }
 
 #[derive(Deserialize)]
@@ -42,6 +44,8 @@ pub struct ConfigUpdate {
     #[serde(default)]
     allow_all_users: bool,
     send_title: bool,
+    #[serde(default)]
+    stream_progress: bool,
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -51,6 +55,7 @@ struct Status {
     connected: bool,
     connection_error: Option<String>,
     delivery_error: Option<String>,
+    progress_error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -63,6 +68,7 @@ pub struct Settings {
     allowed_users: Vec<String>,
     allow_all_users: bool,
     send_title: bool,
+    stream_progress: bool,
 }
 
 struct Runtime {
@@ -71,6 +77,16 @@ struct Runtime {
     socket: tauri::async_runtime::JoinHandle<()>,
     listener: tauri::async_runtime::JoinHandle<()>,
     delivery: tauri::async_runtime::JoinHandle<()>,
+    progress: Option<tauri::async_runtime::JoinHandle<()>>,
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        self.socket.abort();
+        self.listener.abort();
+        self.delivery.abort();
+        if let Some(progress) = &self.progress { progress.abort(); }
+    }
 }
 
 #[derive(Default)]
@@ -83,8 +99,44 @@ struct Inner {
 
 #[derive(Default)]
 struct Sessions {
-    opened: HashSet<SessionKey>,
+    opened: HashMap<SessionKey, OpenSession>,
     routes: Routes,
+}
+
+#[derive(Default)]
+struct OpenSession {
+    delivery: Arc<tokio::sync::Mutex<()>>,
+    title: String,
+    terminal_turn: Option<TerminalTurn>,
+}
+
+struct TerminalTurn {
+    agent: String,
+    progress_revision: Option<u64>,
+}
+
+impl OpenSession {
+    fn report(&mut self, agent: &str, event: AgentEvent, revision: Option<u64>, managed: bool) -> bool {
+        match event {
+            AgentEvent::Prompt => {
+                if self.terminal_turn.as_ref().is_none_or(|turn| turn.agent != agent) {
+                    self.terminal_turn = Some(TerminalTurn {
+                        agent: agent.into(),
+                        progress_revision: revision.filter(|_| managed),
+                    });
+                }
+                false
+            }
+            AgentEvent::Complete => !self.terminal_turn.take().is_some_and(|turn| {
+                turn.agent == agent && turn.progress_revision.is_some() && turn.progress_revision == revision
+            }),
+            AgentEvent::Start | AgentEvent::Error | AgentEvent::End => {
+                self.terminal_turn = None;
+                false
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -203,11 +255,7 @@ impl State {
             inner.config = config.clone();
             (inner.revision, previous)
         };
-        if let Some(runtime) = previous {
-            runtime.socket.abort();
-            runtime.listener.abort();
-            runtime.delivery.abort();
-        }
+        drop(previous);
         self.pending.lock().unwrap().clear();
         self.publish(app);
         if !config.enabled { return; }
@@ -226,6 +274,12 @@ impl State {
             let (state, app, api) = (self.clone(), app.clone(), api.clone());
             async move { socket::run(&api, &events, |connected, error| state.set_connection(&app, revision, connected, error)).await; }
         });
+        let progress = config.stream_progress.then(|| {
+            let hub = app.state::<crate::agent_runtime::State>().hub.clone();
+            let starts = hub.turn_starts();
+            let (state, app, api) = (self.clone(), app.clone(), api.clone());
+            tauri::async_runtime::spawn(progress::deliver(state, app, revision, api, hub, starts))
+        });
         let listener = tauri::async_runtime::spawn({
             let (state, app, api) = (self.clone(), app.clone(), api.clone());
             async move { state.listen(&app, revision, &config, &api, incoming).await; }
@@ -234,7 +288,7 @@ impl State {
             let (state, app, api) = (self.clone(), app.clone(), api.clone());
             async move { state.deliver(&app, revision, &api, queue).await; }
         });
-        self.inner.lock().unwrap().runtime = Some(Runtime { api, output, socket, listener, delivery });
+        self.inner.lock().unwrap().runtime = Some(Runtime { api, output, socket, listener, delivery, progress });
     }
 
     pub fn stop(&self) {
@@ -243,11 +297,7 @@ impl State {
             inner.revision += 1;
             inner.runtime.take()
         };
-        if let Some(runtime) = previous {
-            runtime.socket.abort();
-            runtime.listener.abort();
-            runtime.delivery.abort();
-        }
+        drop(previous);
         self.pending.lock().unwrap().clear();
     }
 
@@ -273,13 +323,30 @@ impl State {
         self.publish(app);
     }
 
+    fn set_progress(&self, app: &AppHandle, revision: u64, error: Option<String>) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.revision != revision || inner.status.progress_error == error { return; }
+        inner.status.progress_error = error;
+        drop(inner);
+        self.publish(app);
+    }
+
+    pub(crate) fn streams_progress(&self) -> bool {
+        self.progress_revision().is_some()
+    }
+
+    fn progress_revision(&self) -> Option<u64> {
+        let inner = self.inner.lock().unwrap();
+        (inner.runtime.is_some() && inner.config.enabled && inner.config.stream_progress).then_some(inner.revision)
+    }
+
     pub fn opened(&self, id: u32, generation: u32) {
-        self.sessions.lock().unwrap().opened.insert(SessionKey { id, generation });
+        self.sessions.lock().unwrap().opened.entry(SessionKey { id, generation }).or_default();
     }
 
     pub fn replaced(&self, id: u32, generation: u32) {
         let mut sessions = self.sessions.lock().unwrap();
-        let previous: Vec<_> = sessions.opened.iter().copied().filter(|key| key.id == id && key.generation != generation).collect();
+        let previous: Vec<_> = sessions.opened.keys().copied().filter(|key| key.id == id && key.generation != generation).collect();
         for key in previous {
             sessions.opened.remove(&key);
             sessions.routes.retire(key);
@@ -291,6 +358,15 @@ impl State {
         let mut sessions = self.sessions.lock().unwrap();
         sessions.opened.remove(&key);
         sessions.routes.retire(key);
+    }
+
+    fn report_terminal(&self, key: SessionKey, agent: &str, event: AgentEvent, title: &str, revision: Option<u64>, managed: bool) -> bool {
+        let mut sessions = self.sessions.lock().unwrap();
+        let Some(session) = sessions.opened.get_mut(&key) else { return false };
+        if revision.is_some() && session.title != title {
+            session.title = title.into();
+        }
+        session.report(agent, event, revision, managed)
     }
 
     fn push(&self, app: &AppHandle, completion: Completion) {
@@ -306,46 +382,64 @@ impl State {
 
     async fn deliver(&self, app: &AppHandle, revision: u64, api: &Api, mut queue: mpsc::Receiver<Completion>) {
         while let Some(completion) = queue.recv().await {
-            let (enabled, send_title) = {
-                let inner = self.inner.lock().unwrap();
-                (inner.revision == revision && inner.config.enabled, inner.config.send_title)
-            };
-            if !enabled { return; }
-            let (open, topic) = {
-                let sessions = self.sessions.lock().unwrap();
-                (sessions.opened.contains(&completion.key), sessions.routes.topic(completion.key))
-            };
-            if !open { continue; }
-            let link = app.state::<crate::remote::RemoteState>().current().and_then(|hub| {
+            self.deliver_completion(app, revision, api, completion).await;
+        }
+    }
+
+    async fn deliver_completion(&self, app: &AppHandle, revision: u64, api: &Api, completion: Completion) {
+        let delivery = self.send_completion(revision, api, &completion, || {
+            app.state::<crate::remote::RemoteState>().current().and_then(|hub| {
                 hub.shared_link(completion.key.id, completion.key.generation)
-            });
-            let title = if send_title && !completion.title.is_empty() { &completion.title } else { "终端会话" };
-            let card = completed_card(title, &completion.agent, completion.key.id, completion.at, link);
-            let mut attempt = 0;
-            let sent = loop {
-                attempt += 1;
-                let result = api.send(topic.as_ref().map(|topic| topic.root.as_str()), "interactive", &card, &completion.uuid).await;
-                match result {
-                    Err(error) if error.retryable() && attempt < 3 => tokio::time::sleep(Duration::from_secs(attempt)).await,
-                    result => break result,
-                }
+            })
+        }).await;
+        match delivery {
+            Ok(true) => self.set_delivery(app, revision, None),
+            Ok(false) => {}
+            Err(error) => self.set_delivery(app, revision, Some(error.to_string())),
+        }
+    }
+
+    async fn send_completion(&self, revision: u64, api: &Api, completion: &Completion, link: impl FnOnce() -> Option<String>) -> Result<bool, ApiError> {
+        let send_title = {
+            let inner = self.inner.lock().unwrap();
+            if inner.revision != revision || !inner.config.enabled { return Ok(false); }
+            inner.config.send_title
+        };
+        if !self.sessions.lock().unwrap().opened.contains_key(&completion.key) { return Ok(false); }
+        let title = if send_title && !completion.title.is_empty() { &completion.title } else { "终端会话" };
+        let card = completed_card(title, &completion.agent, completion.key.id, completion.at, link());
+        self.send_to_topic(revision, api, completion.key, &card, &completion.uuid).await
+    }
+
+    async fn send_to_topic(&self, revision: u64, api: &Api, key: SessionKey, card: &Value, uuid: &str) -> Result<bool, ApiError> {
+        let gate = self.sessions.lock().unwrap().opened.get(&key).map(|session| session.delivery.clone());
+        let Some(gate) = gate else { return Ok(false) };
+        // 首张卡片可能来自实时进展或完成通知，同一终端只创建一个话题入口。
+        let _guard = gate.lock().await;
+        for attempt in 1..=3 {
+            let topic = {
+                let inner = self.inner.lock().unwrap();
+                if inner.revision != revision || !inner.config.enabled { return Ok(false); }
+                let sessions = self.sessions.lock().unwrap();
+                if !sessions.opened.contains_key(&key) { return Ok(false); }
+                sessions.routes.topic(key)
             };
-            match sent {
+            match api.send(topic.as_ref().map(|topic| topic.root.as_str()), "interactive", card, uuid).await {
+                Err(error) if error.retryable() && attempt < 3 => tokio::time::sleep(Duration::from_secs(attempt)).await,
+                Err(error) => return Err(error),
                 Ok(sent) => {
                     let inner = self.inner.lock().unwrap();
-                    if inner.revision != revision { return; }
+                    if inner.revision != revision { return Ok(false); }
                     let mut sessions = self.sessions.lock().unwrap();
                     let mut topic = topic.unwrap_or(Topic { root: sent.message_id, thread: None });
                     if sent.thread_id.as_deref().is_some_and(|thread| valid_id(thread, "omt_")) { topic.thread = sent.thread_id; }
-                    sessions.routes.bind(completion.key, topic);
-                    if !sessions.opened.contains(&completion.key) { sessions.routes.retire(completion.key); }
-                    drop(sessions);
-                    drop(inner);
-                    self.set_delivery(app, revision, None);
+                    sessions.routes.bind(key, topic);
+                    if !sessions.opened.contains_key(&key) { sessions.routes.retire(key); }
+                    return Ok(true);
                 }
-                Err(error) => self.set_delivery(app, revision, Some(error.to_string())),
             }
         }
+        unreachable!()
     }
 
     async fn listen(&self, app: &AppHandle, revision: u64, config: &Config, api: &Api, mut events: mpsc::Receiver<Vec<u8>>) {
@@ -366,7 +460,7 @@ impl State {
             };
             let result = match (route, input.text) {
                 (Route::Expired, _) => Err("原会话已失效，请使用新会话的通知".into()),
-                (Route::Unbound, _) => Err("请打开当前 sTerm 发出的完成通知，从卡片进入回复话题后 @ 机器人".into()),
+                (Route::Unbound, _) => Err("请打开当前 sTerm 发出的通知，从卡片进入回复话题后 @ 机器人".into()),
                 (Route::Session(_), None) => Err("请发送普通文本。斜杠命令和其他操作可在远程终端使用".into()),
                 (Route::Session(key), Some(text)) if text == "打开会话" => {
                     app.state::<crate::remote::RemoteState>().current()
@@ -417,7 +511,7 @@ impl State {
 }
 
 fn completed_card(title: &str, agent: &str, id: u32, at: SystemTime, link: Option<String>) -> Value {
-    let agent = match agent { "claude" => "Claude Code", "codex" => "Codex", "pi" => "Pi", _ => "Agent" };
+    let agent = agent_name(agent);
     let note = format!("{} 已完成 · 会话 #{}\n{}", agent, id, completion_time(at));
     let mut elements = vec![json!({"tag":"div", "text":{"tag":"plain_text", "content":note}})];
     if let Some(url) = link {
@@ -427,17 +521,25 @@ fn completed_card(title: &str, agent: &str, id: u32, at: SystemTime, link: Optio
         "elements":elements})
 }
 
+fn agent_name(agent: &str) -> &'static str {
+    match agent { "claude" => "Claude Code", "codex" => "Codex", "pi" => "Pi", _ => "Agent" }
+}
+
 fn remote_link_elements(url: String) -> [Value; 2] {
-    let hint = if url.contains("#pair=") {
-        "临时配对链接 5 分钟内有效且只能使用一次。失效后请在本话题中 @ 机器人发送「打开会话」获取新链接。"
-    } else {
-        "使用当前浏览器授权或 6 位访问码登录。需要新链接时，请在本话题中 @ 机器人发送「打开会话」。"
-    };
+    let hint = remote_link_hint(&url);
     [
         json!({"tag":"action","actions":[{"tag":"button","type":"primary",
             "text":{"tag":"plain_text","content":"打开原会话"},"url":url}]}),
         json!({"tag":"note","elements":[{"tag":"plain_text","content":hint}]}),
     ]
+}
+
+fn remote_link_hint(url: &str) -> &'static str {
+    if url.contains("#pair=") {
+        "临时配对链接 5 分钟内有效且只能使用一次。失效后请在本话题中 @ 机器人发送「打开会话」获取新链接。"
+    } else {
+        "使用当前浏览器授权或 6 位访问码登录。需要新链接时，请在本话题中 @ 机器人发送「打开会话」。"
+    }
 }
 
 fn completion_time(at: SystemTime) -> String {
@@ -458,6 +560,7 @@ pub fn feishu_settings(window: WebviewWindow, state: tauri::State<State>) -> Res
         status: inner.status.clone(), app_id: inner.config.app_id.clone(), has_secret: !inner.config.app_secret.is_empty(),
         chat_id: inner.config.chat_id.clone(), allowed_users: inner.config.allowed_users.clone(),
         allow_all_users: inner.config.allow_all_users, send_title: inner.config.send_title,
+        stream_progress: inner.config.stream_progress,
     })
 }
 
@@ -473,7 +576,7 @@ pub async fn feishu_save(app: AppHandle, window: WebviewWindow, update: ConfigUp
             app_secret: update.app_secret.unwrap_or_else(|| inner.config.app_secret.clone()).trim().to_owned(),
             chat_id: update.chat_id.trim().to_owned(),
             allow_all_users: update.allow_all_users && update.allowed_users.is_empty(),
-            allowed_users: update.allowed_users, send_title: update.send_title,
+            allowed_users: update.allowed_users, send_title: update.send_title, stream_progress: update.stream_progress,
         }
     };
     config.allowed_users.sort();
@@ -510,12 +613,17 @@ pub fn feishu_agent_event(app: AppHandle, window: WebviewWindow, report: AgentRe
     desktop(&window)?;
     let app_state = app.state::<AppState>();
     let ptys = &app_state.ptys;
+    let state = app.state::<State>();
+    let key = SessionKey { id: report.id, generation: report.generation };
     let completed = ptys.report_agent_event(report.id, report.generation, &report.agent, report.event);
-    if completed {
-        app.state::<State>().push(&app, Completion {
-            key: SessionKey { id: report.id, generation: report.generation },
-            title: report.title.chars().filter(|c| !c.is_control()).take(100).collect(),
-            agent: report.agent, at: SystemTime::now(),
+    let title: String = report.title.chars().filter(|c| !c.is_control()).take(100).collect();
+    let revision = state.progress_revision();
+    let managed = revision.is_some() && matches!(report.event, AgentEvent::Prompt)
+        && app.state::<crate::agent_runtime::State>().hub.has_live_agent(key.id, key.generation, &report.agent);
+    let send = state.report_terminal(key, &report.agent, report.event, &title, revision, managed);
+    if completed && send {
+        state.push(&app, Completion {
+            key, title, agent: report.agent, at: SystemTime::now(),
             uuid: Uuid::new_v4().to_string(),
         });
     }
@@ -558,12 +666,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn completion_routing_keeps_the_first_prompt_source_for_each_round() {
+        let mut session = OpenSession::default();
+        session.report("codex", AgentEvent::Prompt, Some(7), true);
+        session.report("codex", AgentEvent::Prompt, Some(7), false);
+        assert!(!session.report("codex", AgentEvent::Complete, Some(7), false));
+
+        session.report("codex", AgentEvent::Prompt, Some(7), false);
+        assert!(session.report("codex", AgentEvent::Complete, Some(7), false));
+
+        session.report("claude", AgentEvent::Prompt, None, true);
+        session.report("claude", AgentEvent::Prompt, Some(7), true);
+        assert!(session.report("claude", AgentEvent::Complete, Some(7), false));
+
+        session.report("claude", AgentEvent::Prompt, Some(7), true);
+        assert!(session.report("claude", AgentEvent::Complete, Some(8), false));
+
+        session.report("pi", AgentEvent::Prompt, Some(8), false);
+        assert!(session.report("pi", AgentEvent::Complete, Some(8), false));
+    }
+
+    #[test]
     fn stores_credentials_encrypted_and_does_not_export_the_secret() {
         let dir = crate::storage::tests::TempDir::new();
         let path = dir.path().join("feishu.credential");
         let config = Config {
             app_id: "cli_example".into(), app_secret: "secret-for-test".into(), chat_id: "oc_example".into(),
-            allow_all_users: true, ..Config::default()
+            allow_all_users: true, stream_progress: true, ..Config::default()
         };
         config.validate().unwrap();
         save_config(&path, &config).unwrap();
@@ -571,6 +700,9 @@ mod tests {
         let saved = read_config(&path).unwrap();
         assert_eq!(saved.app_secret, config.app_secret);
         assert!(saved.allow_all_users);
+        assert!(saved.stream_progress);
+        let old: Config = serde_json::from_value(json!({"enabled":true,"sendTitle":true})).unwrap();
+        assert!(old.enabled && old.send_title && !old.stream_progress);
         assert!(!valid_id("oc_/outside", "oc_"));
     }
 

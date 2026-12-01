@@ -42,11 +42,18 @@ export function renderFeishuSettings(): { page: HTMLElement; dispose: () => void
   allowAllUsers.type = "checkbox";
   const allowAllUsersRow = element("label", "settings-row settings-toggle-row", "允许群内所有用户续问");
   allowAllUsersRow.append(allowAllUsers);
-  const hint = element("p", "feishu-hint", "清空 Open ID 后可开启全员续问。名单为空且开关关闭时只发通知。续问时请在完成通知的话题中 @ 机器人。");
+  const hint = element("p", "feishu-hint", "清空 Open ID 后可开启全员续问。名单为空且开关关闭时只发通知。续问时请在会话话题中 @ 机器人。");
   const sendTitle = element("input", "settings-switch");
   sendTitle.type = "checkbox";
   const titleRow = element("label", "settings-row settings-toggle-row", "在卡片标题显示会话名称");
   titleRow.append(sendTitle);
+  const streamProgress = element("input", "settings-switch");
+  streamProgress.type = "checkbox";
+  const progressRow = element("label", "settings-row settings-toggle-row", "推送 Agent 实时进展");
+  const progressHint = element("p", "feishu-hint", "开启后，目标群成员可看到 Claude Code 和 Codex 的本轮回答。需开启 Agent 自动接入，并为机器人授予「创建与更新卡片」权限。");
+  progressHint.id = "feishu-progress-hint";
+  streamProgress.setAttribute("aria-describedby", progressHint.id);
+  progressRow.append(streamProgress);
   const status = element("p", "feishu-status", "正在读取设置…");
   status.setAttribute("role", "status");
   const feedback = element("p", "feishu-feedback");
@@ -57,14 +64,14 @@ export function renderFeishuSettings(): { page: HTMLElement; dispose: () => void
   const test = element("button", "settings-integration-btn", "发送测试通知");
   test.type = "button";
   actions.append(save, test);
-  form.append(allowAllUsersRow, hint, titleRow, status, actions, feedback);
+  form.append(allowAllUsersRow, hint, titleRow, progressRow, progressHint, status, actions, feedback);
   page.append(heading, enabledRow, form);
 
   let disposed = false;
   let busy = false;
   let saved: FeishuSettings | undefined;
   let unlisten: (() => void) | undefined;
-  const controls = [enabled, appId, appSecret, chatId, allowedUsers, allowAllUsers, sendTitle, save, test];
+  const controls = [enabled, appId, appSecret, chatId, allowedUsers, allowAllUsers, sendTitle, streamProgress, save, test];
 
   function readAllowedUsers(): string[] {
     return allowedUsers.value.split(/[\s,，]+/).filter(Boolean);
@@ -86,7 +93,8 @@ export function renderFeishuSettings(): { page: HTMLElement; dispose: () => void
       ? value.connectionError ?? "飞书通知已关闭"
       : value.connected ? "长连接已就绪" : value.connectionError ?? "正在连接飞书…";
     if (value.deliveryError) status.textContent += " · " + value.deliveryError;
-    status.classList.toggle("error", Boolean(value.connectionError || value.deliveryError));
+    if (value.progressError) status.textContent += " · " + value.progressError;
+    status.classList.toggle("error", Boolean(value.connectionError || value.deliveryError || value.progressError));
     updateControls();
   }
 
@@ -105,6 +113,7 @@ export function renderFeishuSettings(): { page: HTMLElement; dispose: () => void
       allowedUsers.value = value.allowedUsers.join(", ");
       allowAllUsers.checked = value.allowAllUsers;
       sendTitle.checked = value.sendTitle;
+      streamProgress.checked = value.streamProgress;
     }
     showStatus(value.status);
   }
@@ -137,6 +146,7 @@ export function renderFeishuSettings(): { page: HTMLElement; dispose: () => void
           enabled: enabled.checked, appId: appId.value, appSecret: appSecret.value.trim() || null,
           chatId: chatId.value, allowedUsers: readAllowedUsers(),
           allowAllUsers: allowAllUsers.checked, sendTitle: sendTitle.checked,
+          streamProgress: streamProgress.checked,
         } });
       pendingSave = operation;
       try {

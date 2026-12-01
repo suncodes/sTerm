@@ -1,8 +1,9 @@
 //! 飞书应用鉴权与消息投递。API 错误只返回状态和业务码。
-use reqwest::{Client, Response, StatusCode};
+use reqwest::{Client, ClientBuilder, Method, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
+use uuid::Uuid;
 
 use super::Config;
 
@@ -26,6 +27,10 @@ impl ApiError {
     }
 
     pub fn retryable(&self) -> bool { self.transient }
+
+    pub fn stream_closed(&self) -> bool {
+        matches!(self.code, Some(200850 | 300309))
+    }
 }
 
 impl std::fmt::Display for ApiError {
@@ -79,22 +84,33 @@ pub(super) struct Identity {
 
 pub(super) struct Api {
     client: Client,
+    root: String,
     config: Config,
     token: tokio::sync::Mutex<Option<(String, Instant)>>,
 }
 
 impl Api {
     pub fn new(config: Config) -> Result<Self, String> {
-        let client = Client::builder().https_only(true).redirect(reqwest::redirect::Policy::none())
+        Self::build(config, ROOT.into(), Client::builder().https_only(true))
+    }
+
+    fn build(config: Config, root: String, builder: ClientBuilder) -> Result<Self, String> {
+        let client = builder.redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(8)).timeout(Duration::from_secs(12))
             .user_agent("sTerm").build()
             .map_err(|_| "无法初始化飞书连接")?;
-        Ok(Self { client, config, token: tokio::sync::Mutex::new(None) })
+        Ok(Self { client, root, config, token: tokio::sync::Mutex::new(None) })
+    }
+
+    #[cfg(test)]
+    pub(super) fn mock(config: Config, address: std::net::SocketAddr) -> Self {
+        assert!(address.ip().is_loopback());
+        Self::build(config, format!("http://{address}"), Client::builder().no_proxy()).unwrap()
     }
 
     pub async fn endpoint(&self) -> Result<Endpoint, ApiError> {
         let operation = "长连接鉴权";
-        let response = self.client.post(format!("{ROOT}/callback/ws/endpoint")).header("locale", "zh")
+        let response = self.client.post(format!("{}/callback/ws/endpoint", self.root)).header("locale", "zh")
             .json(&json!({"AppID": self.config.app_id, "AppSecret": self.config.app_secret}))
             .send().await.map_err(|error| ApiError::transport(operation, error))?;
         let mut value = checked(response, operation).await?;
@@ -107,7 +123,7 @@ impl Api {
             if *expiration > Instant::now() && refresh != Some(token.as_str()) { return Ok(token.clone()); }
         }
         let operation = "应用鉴权";
-        let response = self.client.post(format!("{ROOT}/open-apis/auth/v3/tenant_access_token/internal"))
+        let response = self.client.post(format!("{}/open-apis/auth/v3/tenant_access_token/internal", self.root))
             .json(&json!({"app_id": self.config.app_id, "app_secret": self.config.app_secret}))
             .send().await.map_err(|error| ApiError::transport(operation, error))?;
         let value = checked(response, operation).await?;
@@ -118,14 +134,11 @@ impl Api {
         Ok(token.tenant_access_token)
     }
 
-    async fn request(&self, operation: &'static str, path: &str, body: Option<&Value>) -> Result<Value, ApiError> {
+    async fn request(&self, operation: &'static str, method: Method, path: &str, body: Option<&Value>) -> Result<Value, ApiError> {
         let mut token = self.tenant_token(None).await?;
         for attempt in 0..2 {
-            let url = format!("{ROOT}{path}");
-            let request = match body {
-                Some(body) => self.client.post(url).json(body),
-                None => self.client.get(url),
-            };
+            let request = self.client.request(method.clone(), format!("{}{path}", self.root));
+            let request = match body { Some(body) => request.json(body), None => request };
             let response = request.bearer_auth(&token).send().await
                 .map_err(|error| ApiError::transport(operation, error))?;
             match checked(response, operation).await {
@@ -143,7 +156,7 @@ impl Api {
         #[derive(Deserialize)]
         struct Bot { open_id: String, #[serde(default)] app_name: String }
         let operation = "读取机器人身份";
-        let mut value = self.request(operation, "/open-apis/bot/v3/info", None).await?;
+        let mut value = self.request(operation, Method::GET, "/open-apis/bot/v3/info", None).await?;
         let bot: Bot = serde_json::from_value(value["bot"].take()).map_err(|_| ApiError::invalid(operation))?;
         if !super::valid_id(&bot.open_id, "ou_") { return Err(ApiError::invalid(operation)); }
         Ok(Identity { open_id: bot.open_id, name: bot.app_name })
@@ -159,10 +172,44 @@ impl Api {
             "/open-apis/im/v1/messages?receive_id_type=chat_id".to_owned()
         };
         let operation = "消息投递";
-        let mut value = self.request(operation, &path, Some(&body)).await?;
+        let mut value = self.request(operation, Method::POST, &path, Some(&body)).await?;
         let sent: Sent = serde_json::from_value(value["data"].take()).map_err(|_| ApiError::invalid(operation))?;
         if !super::valid_id(&sent.message_id, "om_") { return Err(ApiError::invalid(operation)); }
         Ok(sent)
+    }
+
+    pub async fn create_card(&self, card: &Value) -> Result<String, ApiError> {
+        let operation = "创建进展卡片";
+        let body = json!({"type":"card_json", "data":card.to_string()});
+        let response = self.request(operation, Method::POST, "/open-apis/cardkit/v1/cards", Some(&body)).await?;
+        let id = response["data"]["card_id"].as_str().filter(|id| {
+            !id.is_empty() && id.len() <= 20 && id.bytes().all(|byte| byte.is_ascii_digit())
+        }).ok_or_else(|| ApiError::invalid(operation))?;
+        Ok(id.into())
+    }
+
+    pub async fn stream_text(&self, card: &str, element: &str, sequence: u32, text: &str) -> Result<(), ApiError> {
+        let path = format!("/open-apis/cardkit/v1/cards/{card}/elements/{element}/content");
+        let body = json!({"content":text, "sequence":sequence});
+        self.edit_card("更新进展文本", Method::PUT, &path, body).await
+    }
+
+    pub async fn set_streaming(&self, card: &str, sequence: u32, streaming: bool, summary: &str) -> Result<(), ApiError> {
+        let path = format!("/open-apis/cardkit/v1/cards/{card}/settings");
+        let settings = json!({"config":{"streaming_mode":streaming, "summary":{"content":summary}}});
+        let body = json!({"settings":settings.to_string(), "sequence":sequence});
+        self.edit_card("更新进展卡片配置", Method::PATCH, &path, body).await
+    }
+
+    async fn edit_card(&self, operation: &'static str, method: Method, path: &str, mut body: Value) -> Result<(), ApiError> {
+        body["uuid"] = json!(Uuid::new_v4().to_string());
+        for attempt in 1..=3 {
+            match self.request(operation, method.clone(), path, Some(&body)).await {
+                Err(error) if error.retryable() && attempt < 3 => tokio::time::sleep(Duration::from_secs(attempt)).await,
+                result => return result.map(|_| ()),
+            }
+        }
+        unreachable!()
     }
 }
 
@@ -178,6 +225,6 @@ async fn checked(response: Response, operation: &'static str) -> Result<Value, A
     if status.is_success() && code == Some(0) { return Ok(body); }
     Err(ApiError {
         operation, status: Some(status), code,
-        transient: status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS || matches!(code, Some(1 | 99991400 | 99991401)),
+        transient: status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS || matches!(code, Some(1 | 230020 | 99991400 | 99991401)),
     })
 }

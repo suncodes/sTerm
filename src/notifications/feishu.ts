@@ -10,6 +10,7 @@ export interface FeishuStatus {
   connected: boolean;
   connectionError?: string | null;
   deliveryError?: string | null;
+  progressError?: string | null;
 }
 
 export interface FeishuSettings {
@@ -20,6 +21,7 @@ export interface FeishuSettings {
   allowedUsers: string[];
   allowAllUsers: boolean;
   sendTitle: boolean;
+  streamProgress: boolean;
 }
 
 interface FeishuInput {
