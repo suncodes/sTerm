@@ -12,12 +12,16 @@ sTerm source code is licensed under Apache License 2.0. Third-party components r
 | serde / serde_json / uuid / base64 | lockfile-pinned | Apache-2.0 or MIT |
 | xterm.js and its fit, search, web-links, serialize addons | 5.5.0 / lockfile-pinned | MIT |
 | qrcode | 1.5.4 | MIT |
+| jsQR | 1.4.0 | Apache-2.0 |
+| data-encoding | lockfile-pinned | MIT |
+| url | lockfile-pinned | Apache-2.0 or MIT |
 | marked | 18.3.0 | MIT |
 | DOMPurify | 3.5.0 | Apache-2.0 (selected from Apache-2.0 OR MPL-2.0) |
 | axum / tokio / if-addrs | lockfile-pinned | MIT |
 | prost / prost-derive | 0.14.x | Apache-2.0 |
 | tokio-tungstenite / tungstenite | 0.29.x | MIT |
 | reqwest / sha2 | lockfile-pinned | Apache-2.0 or MIT |
+| russh | 0.65.x | Apache-2.0 |
 | zip | lockfile-pinned | MIT |
 
 Feishu long connections reuse tokio-tungstenite with TLS and use prost for the Protobuf frames described by the [Feishu Go SDK](https://github.com/larksuite/oapi-sdk-go/tree/v3_main/ws). Both build into the existing executable and require no separate runtime.

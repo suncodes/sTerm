@@ -12,6 +12,7 @@ import { showInputDialog, showConfirmDialog } from "../ui/dialog";
 import type { AgentSession, Folder, ImportCandidate, Workspace } from "../types";
 import type { WorkspaceStore } from "./store";
 import type { TerminalSession } from "../terminal/session";
+import type { SshProfileMenu } from "../ssh/profiles";
 
 const sortWs = (a: Workspace, b: Workspace) =>
   Number(b.pinned) - Number(a.pinned) || b.last_used - a.last_used;
@@ -62,6 +63,38 @@ export class Sidebar {
     this.render();
   }
 
+  showSshProfileMenu(event: MouseEvent, row: HTMLElement, actions: SshProfileMenu): void {
+    event.preventDefault();
+    event.stopPropagation();
+    closeAllMenus();
+    row.focus();
+    const withFocus = (action: () => void) => () => {
+      row.focus();
+      action();
+    };
+    const menu = this.buildContextMenu([
+      { label: "连接", icon: Sidebar.ICONS.moveTo, fn: withFocus(actions.connect) },
+      { label: "编辑", icon: Sidebar.ICONS.pencil, fn: withFocus(actions.edit) },
+      { sep: true },
+      { label: "清除已保存的密码", icon: Sidebar.ICONS.x, fn: withFocus(actions.forgetPassword) },
+      { label: "清除 TOTP", icon: Sidebar.ICONS.x, fn: withFocus(actions.forgetTotp) },
+      { label: "移除", icon: Sidebar.ICONS.x, fn: withFocus(actions.remove), danger: true },
+    ], true);
+    menu.classList.add("ssh-profile-menu");
+    menu.onkeydown = key => {
+      if (key.key === "Escape") {
+        closeAllMenus();
+        row.focus();
+      }
+    };
+    menu.addEventListener("focusout", event => {
+      if (!menu.contains(event.relatedTarget as Node | null)) queueMicrotask(() => menu.remove());
+    });
+    const rect = row.getBoundingClientRect();
+    this.showMenuAt(menu, event.clientX || rect.left, event.clientY || rect.bottom);
+    menu.querySelector<HTMLElement>(".menu-item")?.focus();
+  }
+
   /** 查询各工作区是否拥有历史会话；与缓存不同则重渲染（有会话才显示 ▸） */
   private async refreshSessionFlags(): Promise<void> {
     const now = Date.now();
@@ -88,7 +121,7 @@ export class Sidebar {
   }
 
   private render(): void {
-    const list = document.getElementById("ws-list")!;
+    const list = document.getElementById("ws-local-items")!;
     const { folders, workspaces } = this.store.data;
 
     const rootItems = workspaces.filter((w) => !w.folder_id).sort(sortWs);
@@ -109,9 +142,9 @@ export class Sidebar {
     }
 
     // 根级空白处右键：新建文件夹 / 扫描导入
-    list.oncontextmenu = (e) => {
+    document.getElementById("ws-list")!.oncontextmenu = (e) => {
       const t = e.target as HTMLElement;
-      if (t.closest(".ws-item") || t.closest(".folder-header")) return;
+      if (t.closest(".ws-item, .folder-header, #ssh-sidebar")) return;
       e.preventDefault();
       closeAllMenus();
       const menu = this.buildContextMenu([
@@ -121,7 +154,7 @@ export class Sidebar {
       this.showMenuAt(menu, e.clientX, e.clientY);
     };
 
-    closeAllMenus();
+    if (document.querySelector(".context-menu:not(.ssh-profile-menu)")) closeAllMenus();
     // 异步刷新"是否有历史会话"标志（节流 5s；结果变化才重渲染）
     void this.refreshSessionFlags();
   }
@@ -315,6 +348,10 @@ export class Sidebar {
         e.stopPropagation();
         const s2 = this.getActiveSession();
         if (!s2) return;
+        if (s2.isSsh) {
+          showToast("请切换到本地终端后恢复工作区会话");
+          return;
+        }
         const cmd =
           s.agent === "claude"
             ? `claude --resume ${s.session_id}`
@@ -530,6 +567,7 @@ export class Sidebar {
       danger?: boolean;
       sep?: boolean;
     }[],
+    keyboardAccessible = false,
   ): HTMLElement {
     const menu = document.createElement("div");
     menu.className = "context-menu";
@@ -540,7 +578,8 @@ export class Sidebar {
         menu.appendChild(sep);
         continue;
       }
-      const item = document.createElement("div");
+      const item = document.createElement(keyboardAccessible ? "button" : "div");
+      if (item instanceof HTMLButtonElement) item.type = "button";
       item.className = "menu-item" + (it.danger ? " danger" : "");
       if (it.icon) {
         const iconEl = document.createElement("span");

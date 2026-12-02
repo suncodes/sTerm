@@ -39,7 +39,7 @@ export class RemoteController {
     await this.refresh();
   }
 
-  get sessions(): readonly TerminalSession[] { return this.tabs.sessions; }
+  get sessions(): readonly TerminalSession[] { return this.tabs.sessions.filter(session => !session.isSsh); }
   get sharedCount():number{
     const shared=new Set(this.sessions.filter(session=>session.isRemoteShared).map(session=>session.id+":"+session.remoteInfo().generation));
     for(const row of this.agents)if(row.shared)shared.add(row.tabId+":"+row.generation);
@@ -121,7 +121,7 @@ export class RemoteController {
         row.shared=permission.share;row.allowControl=permission.input;this.agentSynced.set(row.runtimeId,key);
       }
       if (!this.status) continue;
-      for (const session of this.tabs.sessions) {
+      for (const session of this.sessions) {
         const policy = this.policy(session);
         const permission = resolveRemotePermission(policy, this.defaults);
         const info = session.remoteInfo();

@@ -1,7 +1,7 @@
 {
   "name": "sterm",
   "private": true,
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "A lightweight Windows terminal for AI coding agents.",
   "license": "Apache-2.0",
   "author": "suncodes",
@@ -38,6 +38,7 @@
     "@xterm/addon-web-links": "^0.11.0",
     "@xterm/xterm": "^5.5.0",
     "dompurify": "^3.5.0",
+    "jsqr": "1.4.0",
     "marked": "^18.3.0",
     "qrcode": "1.5.4"
   },

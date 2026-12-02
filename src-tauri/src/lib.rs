@@ -15,6 +15,7 @@ mod tunnel_process;
 mod paths;
 mod storage;
 mod secure;
+mod ssh;
 mod win_cwd;
 mod workspaces;
 
@@ -517,6 +518,7 @@ pub fn run() {
             app.manage(agent_runtime::State::default());
             app.manage(tunnel::TunnelState::default());
             app.manage(feishu::State::default());
+            app.manage(ssh::State::default());
             app.manage(AppState {
                 ptys: pty::PtyManager::new(),
                 ws: store,
@@ -536,6 +538,7 @@ pub fn run() {
                 window.app_handle().state::<remote::RemoteState>().stop();
                 window.app_handle().state::<agent_runtime::State>().stop();
                 window.app_handle().state::<feishu::State>().stop();
+                window.app_handle().state::<ssh::State>().close_all();
                 if let Some(state) = window.app_handle().try_state::<AppState>() {
                     state.ptys.kill_all();
                 }
@@ -589,6 +592,18 @@ pub fn run() {
             pty_write,
             pty_resize,
             pty_kill,
+            ssh::profiles::ssh_profile_list,
+            ssh::profiles::ssh_profile_save,
+            ssh::profiles::ssh_profile_remove,
+            ssh::profiles::ssh_profile_forget_password,
+            ssh::profiles::ssh_profile_forget_totp,
+            ssh::ssh_validate_options,
+            ssh::ssh_connect,
+            ssh::ssh_respond,
+            ssh::ssh_totp_code,
+            ssh::ssh_write,
+            ssh::ssh_resize,
+            ssh::ssh_close,
             get_shell_cwd,
             shell_integration_status,
             install_shell_integration,

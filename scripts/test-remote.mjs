@@ -248,7 +248,7 @@ const controllerBundle = await build({
     plugin.onResolve({ filter: /^@tauri-apps\// }, args => ({ path: args.path, namespace: "fixture" }));
     plugin.onResolve({filter:/^@xterm\//},args=>({path:args.path,namespace:"xterm-fixture"}));
     plugin.onLoad({filter:/.*/,namespace:"xterm-fixture"},()=>({contents:"export class Terminal{} export class FitAddon{} export class SearchAddon{} export class SerializeAddon{} export class WebLinksAddon{}",loader:"js"}));
-    plugin.onLoad({ filter: /.*/, namespace: "fixture" }, () => ({ contents: 'export const invoke = (...args) => globalThis.remoteFixture.invoke(...args); export const listen = async () => () => {}; export const readText=async()=>""; export const writeText=async()=>{};', loader: "js" }));
+    plugin.onLoad({ filter: /.*/, namespace: "fixture" }, () => ({ contents: 'export class Channel {} export const invoke = (...args) => globalThis.remoteFixture.invoke(...args); export const listen = async () => () => {}; export const readText=async()=>""; export const writeText=async()=>{};', loader: "js" }));
   } }],
 });
 const { RemoteController,TerminalSession,setupAgentAccess } = await import("data:text/javascript;base64," + Buffer.from(controllerBundle.outputFiles[0].contents).toString("base64"));
@@ -334,11 +334,13 @@ test("controller applies inherited permissions to new and restarted sessions and
     async setRemoteShared(share, input) { this.isRemoteShared = share; this.isRemoteControllable = input; },
   });
   const inherited = session(1), exception = session(2);
-  const tabs = { sessions: [inherited, exception] };
+  const ssh = { ...session(4), isSsh: true };
+  const tabs = { sessions: [inherited, exception, ssh] };
   const controller = new RemoteController(tabs);
   await controller.start(18765, false);
   assert.equal(inherited.isRemoteShared, true);
   assert.equal(inherited.isRemoteControllable, false);
+  assert.ok(!controller.sessions.includes(ssh));
   await Promise.all([controller.sync(), controller.setDefaults({ share: false, input: false })]);
   assert.equal(inherited.isRemoteShared, false);
   await controller.setDefaults({ share: true, input: false });
@@ -366,6 +368,8 @@ test("controller applies inherited permissions to new and restarted sessions and
   assert.equal(created.isRemoteShared, true);
   await Promise.all([controller.setDefaults({ share: true, input: false }), controller.setDefaults({ share: true, input: true })]);
   assert.equal(inherited.isRemoteControllable, true);
+  assert.equal(ssh.isRemoteShared, false);
+  assert.equal(ssh.isRemoteControllable, false);
   await controller.stop();
   assert.ok(tabs.sessions.every(item => !item.isRemoteShared));
   assert.deepEqual(new RemoteController(tabs).defaults, { share: true, input: true });

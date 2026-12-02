@@ -4,6 +4,7 @@ import { TerminalSession } from "./session";
 import { AGENT_STATUS_LABELS } from "./agentstate";
 import type { AgentEvent } from "./agentevents";
 import type { AgentName, ShellInfo } from "../types";
+import { formatSshTarget, type SshOptions } from "../ssh/connection";
 
 interface OutputPayload {
   id: number;
@@ -81,23 +82,36 @@ export class TabManager {
   }
 
   /** 未指定目录时使用默认目录；标题仅在保存工作区或手工重命名时更新。 */
-  async newTab(title?: string, cwd?: string): Promise<TerminalSession> {
+  newTab(title?: string, cwd?: string): Promise<TerminalSession> {
+    return this.createTab(title, cwd);
+  }
+
+  newSshTab(ssh: SshOptions, name?: string, profileId?: string): Promise<TerminalSession> {
+    return this.createTab(name || formatSshTarget(ssh), undefined, ssh, profileId);
+  }
+
+  private async createTab(title?: string, cwd?: string, ssh?: SshOptions, sshProfileId?: string): Promise<TerminalSession> {
     const session = new TerminalSession({
       id: this.nextId++,
       panesEl: this.opts.panesEl,
       shell: this.opts.shell,
+      ssh,
+      sshProfileId,
       cwd: cwd ?? null,
       fontSize: this.opts.getTermFontSize?.(),
       title,
       onCwd: this.opts.onCwd,
       onAgent: this.opts.onAgent,
       onSaveToWorkspace: this.opts.onSaveToWorkspace,
-      onLifecycle: () => this.opts.onSessionsChange?.(this),
+      onLifecycle: () => {
+        if (ssh) this.updateSshTab(session);
+        this.opts.onSessionsChange?.(this);
+      },
       onAgentStatus: (session) => this.handleAgentStatus(session),
       onAgentEvent: this.opts.onAgentEvent,
       onSidebarToggle: this.opts.onSidebarToggle,
       onNewTab: () => void this.newTab(),
-      onCloseTab: () => this.closeActive(),
+      onCloseTab: () => this.closeTab(session.id),
       onSearchOpen: this.opts.onSearchOpen,
     });
     this.sessions.push(session);
@@ -139,6 +153,8 @@ export class TabManager {
       this.updateEmptyState();
       const tabsEl = document.getElementById("status-tabs");
       if (tabsEl) tabsEl.textContent = "0 个标签";
+      const shellLabel = document.getElementById("status-shell");
+      if (shellLabel) shellLabel.textContent = this.opts.shell.name;
       return;
     }
     if (this.activeIdx >= this.sessions.length) {
@@ -212,6 +228,14 @@ export class TabManager {
         if (e.button === 1) this.closeTab(s.id); // 中键关闭
       };
 
+      if (s.isSsh) {
+        const badge = document.createElement("span");
+        badge.className = "tab-ssh";
+        badge.textContent = "SSH";
+        tab.append(badge);
+        this.updateSshTab(s, tab);
+      }
+
       // Agent 状态点（none 时不渲染）
       if (s.agentState.status !== "none") {
         const dot = document.createElement("span");
@@ -246,6 +270,21 @@ export class TabManager {
       tab.appendChild(close);
 
       el.appendChild(tab);
+    }
+  }
+
+  private updateSshTab(session: TerminalSession, tab?: HTMLElement): void {
+    const element = tab ?? this.opts.tabsEl.querySelector<HTMLElement>(`.tab[data-session-id="${session.id}"]`);
+    if (!element) return;
+    const sshStatus = session.sshStatus;
+    const status = {
+      connecting: "正在连接", connected: "已连接", closed: "已断开", failed: "连接失败",
+    }[sshStatus];
+    element.dataset.sshStatus = sshStatus;
+    element.title = [session.title, `${session.sshTarget} · ${status}`].join("\n");
+    if (session.isActive) {
+      const shellLabel = document.getElementById("status-shell");
+      if (shellLabel) shellLabel.textContent = `SSH · ${status}`;
     }
   }
 

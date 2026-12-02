@@ -23,11 +23,23 @@
             </svg>
           </button>
         </div>
-        <div id="ws-list" class="ws-list"></div>
-        <div id="ws-empty" class="ws-empty">
-          <div class="ws-empty-glyph">&gt;_</div>
-          暂无工作区<br />
-          <span class="dim">在终端运行 claude / codex 时<br />会提示保存到此处</span>
+        <div id="ws-list" class="ws-list">
+          <div id="ws-local-items"></div>
+          <section id="ssh-sidebar" class="folder" aria-labelledby="ssh-group-toggle">
+            <div class="folder-header ssh-folder-header">
+              <button id="ssh-group-toggle" type="button" aria-expanded="true" aria-controls="ssh-profiles">
+                <span class="folder-caret" aria-hidden="true">▾</span>
+                <span class="folder-name">SSH 连接</span>
+              </button>
+              <button id="btn-add-ssh" type="button" title="添加 SSH 连接" aria-label="添加 SSH 连接" aria-haspopup="dialog">＋</button>
+            </div>
+            <div id="ssh-profiles" class="folder-items"></div>
+          </section>
+          <div id="ws-empty" class="ws-empty">
+            <div class="ws-empty-glyph">&gt;_</div>
+            暂无工作区<br />
+            <span class="dim">在终端运行 claude / codex 时<br />会提示保存到此处</span>
+          </div>
         </div>
       </aside>
       <div id="splitter" title="拖动调整宽度 · 双击恢复默认"></div>
@@ -47,6 +59,7 @@
               <path d="M3.5 6l4.5 4.5L12.5 6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
             </svg>
           </button>
+          <button id="btn-ssh-connect" type="button" title="SSH 快速连接" aria-haspopup="dialog">SSH</button>
           <button id="btn-settings" title="设置">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.15.24a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.15.24a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.15-.24a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.15-.24a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" />
@@ -93,6 +106,24 @@
       </main>
     </div>
     <div id="toasts"></div>
+    <dialog id="ssh-connect-dialog" class="dialog-card" aria-labelledby="ssh-connect-title">
+      <form class="ssh-form" autocomplete="off">
+        <h2 id="ssh-connect-title" class="dialog-title">SSH 快速连接</h2>
+        <div class="ssh-address">
+          <label>主机地址<input class="dialog-input" name="host" placeholder="主机名、IP 或粘贴 ssh 命令" required spellcheck="false" /></label>
+          <label>端口<input class="dialog-input" name="port" type="number" value="22" min="1" max="65535" required /></label>
+        </div>
+          <label>用户名<input class="dialog-input" name="username" required spellcheck="false" /></label>
+        <label>私钥路径（可选）<input class="dialog-input" name="identityFile" placeholder="本机私钥文件的完整路径" spellcheck="false" /></label>
+        <label class="ssh-save-toggle" hidden><input type="checkbox" name="save" /> 保存到侧栏</label>
+        <label hidden>连接名称（可选）<input class="dialog-input" name="name" placeholder="留空时使用连接目标" /></label>
+        <p class="ssh-error" role="alert"></p>
+        <div class="dialog-buttons">
+          <button type="button" class="dialog-btn" data-cancel>取消</button>
+          <button type="submit" class="dialog-btn accent" data-submit>连接</button>
+        </div>
+      </form>
+    </dialog>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

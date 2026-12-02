@@ -16,6 +16,8 @@ import { showToast } from "../ui/toast";
 import type { AgentName, ShellInfo } from "../types";
 import type { SharedSession } from "../remote/types";
 import { PendingTerminalSequence } from "../remote/pending";
+import { formatSshTarget, SshConnection, type SshOptions } from "../ssh/connection";
+import { renderSshProgress, renderSshPrompt } from "../ssh/forms";
 
 /** 状态栏：当前活动终端尺寸 */
 function updateStatusSize(cols: number, rows: number): void {
@@ -28,6 +30,8 @@ export interface SessionOptions {
   /** 终端面板容器（session 会创建自己的 pane 挂进去） */
   panesEl: HTMLElement;
   shell: ShellInfo;
+  ssh?: SshOptions;
+  sshProfileId?: string;
   /** 初始工作目录（null 时由 Rust 侧回退到用户主目录） */
   cwd: string | null;
   /** 终端字号（来自设置） */
@@ -74,6 +78,11 @@ export class TerminalSession {
   private disposed = false;
   private termEl: HTMLElement;
   private overlay: HTMLElement;
+  private readonly ssh: SshConnection | undefined;
+  private sshLogin: HTMLElement | undefined;
+  private sshPromptAbort: AbortController | undefined;
+  private sshExitDetail: HTMLElement | undefined;
+  private sshRetry: HTMLButtonElement | undefined;
   private fitAddon = new FitAddon();
   private inputListener: IDisposable;
   private tracker = new LineTracker();
@@ -109,6 +118,7 @@ export class TerminalSession {
     this.opts = opts;
     this.id = opts.id;
     this.shell = opts.shell;
+    this.ssh = opts.ssh && new SshConnection(opts.ssh, opts.sshProfileId);
     this.cwd = opts.cwd;
     this.title = opts.title ?? "未命名";
 
@@ -130,11 +140,19 @@ export class TerminalSession {
     this.overlay.className = "term-overlay hidden";
     const title = document.createElement("div");
     title.className = "overlay-title";
-    title.textContent = "进程已退出";
+    title.textContent = this.ssh ? "SSH 连接已结束" : "进程已退出";
     const btn = document.createElement("button");
-    btn.textContent = "重新启动 shell";
+    btn.textContent = this.ssh ? "重新连接" : "重新启动 shell";
     btn.onclick = () => void this.restart();
-    this.overlay.append(title, btn);
+    this.overlay.append(title);
+    if (this.ssh) {
+      this.sshRetry = btn;
+      this.sshExitDetail = document.createElement("div");
+      this.sshExitDetail.className = "ssh-exit-detail";
+      this.sshExitDetail.setAttribute("role", "status");
+      this.overlay.append(this.sshExitDetail);
+    }
+    this.overlay.append(btn);
     this.pane.appendChild(this.overlay);
     opts.panesEl.appendChild(this.pane);
 
@@ -178,6 +196,7 @@ export class TerminalSession {
 
     // 自定义右键菜单（禁用 WebView2 默认菜单）
     this.pane.addEventListener("contextmenu", (e) => {
+      if (this.sshLogin?.contains(e.target as Node)) return;
       e.preventDefault();
       e.stopPropagation();
       this.showContextMenu(e);
@@ -187,11 +206,11 @@ export class TerminalSession {
     // 输入：先喂给检测器，再原样转发给 PTY
     this.inputListener = onTerminalData(this.term, (data, userInput) => {
       if (!userInput) {
-        void invoke("pty_write", { id: this.id, generation: this.generation, data, protocolReply: true }).catch(() => {});
+        void this.sendInput(data, true).catch(() => {});
         return;
       }
       if (this.remoteControlled) return;
-      const line = this.tracker.feed(data);
+      const line = this.isSsh ? null : this.tracker.feed(data);
       if (line !== null) {
         const agent = extractAgent(line);
         if (agent) {
@@ -232,7 +251,7 @@ export class TerminalSession {
     this.term.parser.registerOscHandler(7501, (data) => {
       if (!this.acceptsOutput()) return true;
       if (data === "?") {
-        void invoke("pty_write", { id: this.id, generation: this.generation, data: PROGRAM_STATUS_RESPONSE, protocolReply: true }).catch(() => {});
+        void this.sendInput(PROGRAM_STATUS_RESPONSE, true).catch(() => {});
         return true;
       }
       return this.agentOsc.acceptProgramStatus(data);
@@ -268,6 +287,20 @@ export class TerminalSession {
     this.outQueue = [];
     this.mouseModeFilter.reset();
     this.overlay.classList.add("hidden");
+    const ssh = this.ssh;
+    const target = this.sshTarget;
+    const login = target ? document.createElement("div") : undefined;
+    if (login && target) {
+      this.term.reset();
+      login.className = "ssh-login";
+      login.addEventListener("keydown", event => {
+        if (event.key === "Escape" && !event.isComposing) this.opts.onCloseTab?.();
+      });
+      this.sshLogin = login;
+      this.pane.append(login);
+      renderSshProgress(login, `正在连接 ${target}…`, () => this.opts.onCloseTab?.());
+      this.opts.onLifecycle?.();
+    }
     try {
       // 标签已激活，先测量一次；下一帧再次确认布局后再创建 PTY。
       this.fitTerminal();
@@ -276,16 +309,33 @@ export class TerminalSession {
       this.fitTerminal();
       const cols = this.term.cols;
       const rows = this.term.rows;
-      await invoke("pty_spawn", {
-        id: this.id,
-        generation,
-        shellId: this.shell.id,
-        cwd: this.cwd ?? this.opts.cwd,
-        cols,
-        rows,
-      });
+      if (ssh && login && target) {
+        await ssh.start(this.id, generation, { cols, rows }, {
+          prompt: (prompt, respond, totp) => {
+            if (this.disposed || generation !== this.generation) return;
+            this.sshPromptAbort?.abort();
+            const controller = new AbortController();
+            this.sshPromptAbort = controller;
+            renderSshPrompt(login, target, prompt, respond, () => this.opts.onCloseTab?.(), controller.signal, totp);
+          },
+          output: data => this.handleOutput(generation, data),
+          closed: error => this.handleExit(generation, error),
+          notice: message => {
+            if (!this.disposed && generation === this.generation) showToast(message);
+          },
+        });
+      } else {
+        await invoke("pty_spawn", {
+          id: this.id,
+          generation,
+          shellId: this.shell.id,
+          cwd: this.cwd ?? this.opts.cwd,
+          cols,
+          rows,
+        });
+      }
       if (this.disposed) {
-        await invoke("pty_kill", { id: this.id, generation }).catch(() => {});
+        await this.closeBackend(generation).catch(() => {});
         return;
       }
       // shell 可能在 spawn 返回前退出，不能覆盖退出事件设置的状态。
@@ -298,11 +348,19 @@ export class TerminalSession {
       }
     } catch (error) {
       if (!this.disposed) {
-        this.term.write("\r\nShell 启动失败：" + String(error) + "\r\n");
-        this.overlay.classList.remove("hidden");
+        if (this.ssh) {
+          this.handleExit(generation, String(error));
+        } else {
+          this.term.write("\r\nShell 启动失败：" + String(error) + "\r\n");
+          this.overlay.classList.remove("hidden");
+          console.error("PTY 启动失败", error);
+        }
       }
-      console.error("PTY 启动失败", error);
     } finally {
+      this.sshPromptAbort?.abort();
+      this.sshPromptAbort = undefined;
+      this.sshLogin?.remove();
+      this.sshLogin = undefined;
       this.starting = false;
       this.opts.onLifecycle?.();
     }
@@ -316,15 +374,38 @@ export class TerminalSession {
   /** Agent 状态机：标签状态点（运行中/空闲/退出） */
   readonly agentState = new AgentState(() => this.opts.onAgentStatus?.(this));
 
+  get sshTarget(): string | undefined {
+    return this.opts.ssh && formatSshTarget(this.opts.ssh);
+  }
+
+  get sshStatus(): "connecting" | "connected" | "closed" | "failed" {
+    if (this.generation > 0 && this.exitedGeneration === this.generation) {
+      return this.sshExitDetail?.textContent ? "failed" : "closed";
+    }
+    return this.alive ? "connected" : "connecting";
+  }
+
+  private sendInput(data: string, protocolReply: boolean): Promise<void> {
+    if (this.ssh) return this.ssh.write(this.id, this.generation, data);
+    return invoke("pty_write", { id: this.id, generation: this.generation, data, protocolReply });
+  }
+
+  private closeBackend(generation: number): Promise<void> {
+    if (this.ssh) return this.ssh.close(this.id, generation);
+    return invoke("pty_kill", { id: this.id, generation });
+  }
+
   async write(data: string): Promise<void> {
     if (!this.alive) return;
     if (this.remoteControlled) { showToast("手机正在控制，请先收回控制权"); return; }
-    await invoke("pty_write", { id: this.id, generation: this.generation, data }).catch(() => {});
+    await this.sendInput(data, false).catch(error => {
+      if (this.ssh && this.isRunning) showToast(String(error));
+    });
   }
 
   /** 往终端注入一条命令并回车（点击工作区 cd、一键 resume 等） */
   async writeCommand(cmd: string): Promise<void> {
-    if (!this.alive) return;
+    if (!this.alive || this.isSsh) return;
     await this.write(cmd + "\r");
     this.term.focus();
   }
@@ -335,7 +416,7 @@ export class TerminalSession {
 
   /** 已有 OSC 7 时使用上报值；其余查询合并，并丢弃旧 Shell 的响应。 */
   async refreshCwd(): Promise<void> {
-    if (this.disposed || !this.alive || this.cwdReported) return;
+    if (this.isSsh || this.disposed || !this.alive || this.cwdReported) return;
     if (this.cwdQuery) return this.cwdQuery;
     const generation = this.generation;
     const query: Promise<void> = invoke<string | null>("get_shell_cwd", { id: this.id, generation })
@@ -371,7 +452,7 @@ export class TerminalSession {
     this.opts.onAgentEvent?.(this, event);
   }
 
-  handleExit(generation: number): void {
+  handleExit(generation: number, error?: string | null): void {
     if (this.disposed || generation !== this.generation) return;
     this.exitedGeneration = generation;
     this.agentRuntimeId = null;
@@ -380,12 +461,20 @@ export class TerminalSession {
     this.agentState.markExited();
     this.alive = false;
     this.cancelResize();
+    if (this.flushTimer !== null) {
+      window.clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
     this.flush();
     const remaining = this.mouseModeFilter.finish();
     if (remaining) this.writeOutput(remaining);
-    this.writeOutput("\r\n\x1b[90m■ shell 进程已退出\x1b[0m\r\n");
+    this.writeOutput(this.ssh ? "\r\n\x1b[90m■ SSH 连接已结束\x1b[0m\r\n" : "\r\n\x1b[90m■ shell 进程已退出\x1b[0m\r\n");
+    if (this.sshExitDetail) {
+      this.sshExitDetail.textContent = error ?? "";
+    }
     if (this.remoteShared) void this.setRemoteShared(false, false).catch(() => this.remoteDisabled());
     this.overlay.classList.remove("hidden");
+    if (this.activeFlag) this.sshRetry?.focus();
     this.opts.onLifecycle?.();
   }
 
@@ -399,6 +488,7 @@ export class TerminalSession {
     if (agent) this.opts.onAgentEvent?.(this, { agent, event: "end" });
     this.agentOsc.shellPrompt();
     this.agentState.markShellPrompt();
+    if (this.isSsh) return true;
     const path = cwdFromFileUri(data);
     if (!path) return true; // 远端 POSIX 路径只清理状态，不当作 Windows 工作区。
     this.cwdReported = true;
@@ -413,7 +503,15 @@ export class TerminalSession {
     if (!active) this.cancelResize();
     if (active) {
       this.refit();
-      this.term.focus();
+      if (this.sshLogin) {
+        this.sshLogin.querySelector<HTMLElement>("input, select, button")?.focus();
+      } else if (this.sshRetry && !this.overlay.classList.contains("hidden")) {
+        this.sshRetry.focus();
+      } else {
+        this.term.focus();
+      }
+      const shellLabel = document.getElementById("status-shell");
+      if (shellLabel) shellLabel.textContent = this.isSsh ? "SSH" : this.shell.name;
       updateStatusSize(this.term.cols, this.term.rows);
     }
   }
@@ -474,7 +572,7 @@ export class TerminalSession {
 
   /** 先解析已到达的输出，避免在终端切换界面时提交飞书消息。 */
   async allowsAgentInput(generation: number): Promise<boolean> {
-    if (!this.isRunning || generation !== this.generation) return false;
+    if (this.isSsh || !this.isRunning || generation !== this.generation) return false;
     if (this.flushTimer !== null) { window.clearTimeout(this.flushTimer); this.flushTimer = null; }
     this.flush();
     await new Promise<void>(resolve => this.term.write("", resolve));
@@ -488,6 +586,7 @@ export class TerminalSession {
   }
 
   get isRunning(): boolean { return this.alive && !this.disposed && !this.starting; }
+  get isSsh(): boolean { return this.ssh !== undefined; }
   setAgentRuntime(runtimeId:string|null):void{this.agentRuntimeId=runtimeId;}
   get isAgentMode(): boolean { return this.agentRuntimeId !== null; }
   get isRemoteShared(): boolean { return this.remoteShared; }
@@ -506,7 +605,7 @@ export class TerminalSession {
   }
 
   private async updateRemoteSharing(enabled: boolean, allowControl: boolean, generation: number): Promise<void> {
-    if (enabled && !this.alive) return;
+    if (this.isSsh || enabled && !this.alive) return;
     const wasShared = this.remoteShared;
     const previousAllow = this.remoteAllowControl;
     const previousSeq = this.remoteSeq;
@@ -638,7 +737,8 @@ export class TerminalSession {
     const generation = this.generation;
     this.resizeInFlight = true;
     try {
-      await invoke("pty_resize", { id: this.id, generation, ...size });
+      if (this.ssh) await this.ssh.resize(this.id, generation, size);
+      else await invoke("pty_resize", { id: this.id, generation, ...size });
       if (!this.disposed && generation === this.generation) {
         this.ptySentCols = size.cols;
         this.ptySentRows = size.rows;
@@ -823,7 +923,7 @@ export class TerminalSession {
     const sep = document.createElement("div");
     sep.className = "menu-sep";
     menu.appendChild(sep);
-    mk("保存到工作区", ICONS.saveWs, null, true, () => this.opts.onSaveToWorkspace?.(this));
+    if (!this.isSsh) mk("保存到工作区", ICONS.saveWs, null, true, () => this.opts.onSaveToWorkspace?.(this));
 
     document.body.appendChild(menu);
     const w = menu.offsetWidth || 200;
@@ -844,13 +944,14 @@ export class TerminalSession {
     this.alive = false;
     this.cancelResize();
     this.resizeObserver.disconnect();
+    this.sshPromptAbort?.abort();
     this.agentState.dispose();
     this.outQueue = [];
     if (this.flushTimer !== null) {
       clearTimeout(this.flushTimer);
       this.flushTimer = null;
     }
-    void invoke("pty_kill", { id: this.id, generation: this.generation }).catch(() => {});
+    void this.closeBackend(this.generation).catch(() => {});
     this.inputListener.dispose();
     this.term.dispose();
     this.pane.remove();

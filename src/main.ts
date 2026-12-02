@@ -14,6 +14,7 @@ import { WorkspaceStore } from "./workspaces/store";
 import { Sidebar, closeAllMenus } from "./workspaces/sidebar";
 import { showToast } from "./ui/toast";
 import { showConfirmDialog } from "./ui/dialog";
+import { SshProfiles } from "./ssh/profiles";
 import { applyLayoutFonts, loadFontSettings, openSettings } from "./ui/settings";
 import { normPath, sleep } from "./util";
 import type { AgentName, ShellInfo } from "./types";
@@ -75,7 +76,7 @@ async function main(): Promise<void> {
     panesEl: document.getElementById("panes")!,
     shell,
     onAgent: (session, agent) => agentFlow(session, agent, store),
-    onAgentEvent: (session, event) => notifications.report(session, event),
+    onAgentEvent: (session, event) => { if (!session.isSsh) notifications.report(session, event); },
     onSidebarToggle: toggleSidebar,
     onSearchOpen: () => openSearch(),
     onSessionsChange: (manager) => {
@@ -153,6 +154,10 @@ async function main(): Promise<void> {
 
   // 新建标签按钮
   document.getElementById("btn-new-tab")?.addEventListener("click", () => void tabs.newTab());
+  new SshProfiles(
+    (options, name, profileId) => { void tabs.newSshTab(options, name, profileId); },
+    (event, row, actions) => sidebar.showSshProfileMenu(event, row, actions),
+  );
 
   // 标签列表（会话多时的「更多」入口）
   document.getElementById("btn-tab-list")?.addEventListener("click", (e) => {
@@ -362,7 +367,7 @@ function buildTabContextMenu(
     menu.appendChild(item);
   };
 
-  mk("保存到工作区", ICONS.saveWs, () => void saveSessionToWorkspace(session, store, tabs));
+  if (!session.isSsh) mk("保存到工作区", ICONS.saveWs, () => void saveSessionToWorkspace(session, store, tabs));
   mk("重命名", ICONS.rename, () => tabs.startTabRename(session));
   const sep = document.createElement("div");
   sep.className = "menu-sep";
@@ -407,7 +412,7 @@ function openTabListMenu(tabs: TabManager, anchor: HTMLElement): void {
 
     const label = document.createElement("span");
     label.className = "tab-list-label";
-    label.textContent = s.title;
+    label.textContent = s.isSsh ? `SSH · ${s.title}` : s.title;
     label.title = s.title;
     row.appendChild(label);
 

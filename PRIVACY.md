@@ -11,6 +11,7 @@ sTerm 是本地桌面应用。默认不发起遥测、分析或账号登录请�
 | 数据 | 默认位置 | 用途 |
 | --- | --- | --- |
 | 工作区与悬浮窗偏好 | %APPDATA%\io.github.suncodes.sterm | 保存用户创建的工作区、文件夹和悬浮窗设置 |
+| SSH 连接与可选凭证 | %APPDATA%\io.github.suncodes.sterm\ssh-connections.json | 保存连接配置。服务器密码和已导入的 TOTP 使用当前 Windows 用户的 DPAPI 加密。二维码在本机读取 |
 | 诊断日志 | %LOCALAPPDATA%\io.github.suncodes.sterm\logs | 排查启动、窗口和终端生命周期问题；最多保留当前日志和一份轮转日志 |
 | Pi 事件信箱 | %LOCALAPPDATA%\sTerm\events | 在应用运行期间转发 Pi 的状态事件；会话结束后自动清理 |
 | WebView 本地设置 | 应用 WebView 存储 | 保存界面字号、侧栏宽度、远程默认权限与监听偏好 |
