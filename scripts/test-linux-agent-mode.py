@@ -80,11 +80,8 @@ class Chrome:
 
 
 class SshFixture(paramiko.ServerInterface):
-    def __init__(self, distribution, processes, working_directory):
-        self.distribution = distribution
-        self.processes = processes
-        self.working_directory = working_directory
-        self.pty_channels = set()
+    def __init__(self):
+        self.requests = []
 
     def check_auth_password(self, username, password):
         return paramiko.AUTH_SUCCESSFUL if (username, password) == ("probe", "sterm-fixture") else paramiko.AUTH_FAILED
@@ -93,54 +90,36 @@ class SshFixture(paramiko.ServerInterface):
         return "password"
 
     def check_channel_request(self, kind, channel):
+        self.requests.append(kind)
         return paramiko.OPEN_SUCCEEDED if kind == "session" else paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
 
     def check_channel_pty_request(self, channel, term, width, height, pixelwidth, pixelheight, modes):
-        self.pty_channels.add(channel.get_id())
+        self.requests.append("pty")
         return True
 
     def check_channel_window_change_request(self, channel, width, height, pixelwidth, pixelheight):
         return True
 
     def check_channel_exec_request(self, channel, command):
-        command = command.decode()
-        assert command.startswith(("python3 -u -c ", "exec 'bash' ")), command[:100]
-        arguments = ["wsl.exe", "--distribution", self.distribution, "--exec"]
-        if channel.get_id() in self.pty_channels:
-            arguments.extend(["env", "SHELL=/bin/bash", "script", "-q", "-c", "stty cols 130 rows 38; " + command, "/dev/null"])
-        else:
-            arguments.extend(["bash", "-c", command])
-        process = subprocess.Popen(arguments, cwd=self.working_directory, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW)
-        self.processes.append(process)
+        self.requests.append("exec")
+        return False
 
-        def output():
-            try:
-                while True:
-                    data = os.read(process.stdout.fileno(), 32768)
-                    if not data:
-                        break
-                    channel.sendall(data)
-                process.wait(timeout=5)
-                channel.send_exit_status(process.returncode)
-            except (OSError, EOFError, subprocess.TimeoutExpired):
-                pass
-            finally:
-                channel.close()
+    def check_channel_shell_request(self, channel):
+        self.requests.append("shell")
 
         def incoming():
             try:
+                channel.sendall(b"STERM_SSH_READY> ")
                 while True:
                     data = channel.recv(32768)
                     if not data:
                         break
-                    process.stdin.write(data)
-                    process.stdin.flush()
+                    channel.sendall(data)
             except (OSError, EOFError):
                 pass
             finally:
-                process.stdin.close()
+                channel.close()
 
-        threading.Thread(target=output, daemon=True).start()
         threading.Thread(target=incoming, daemon=True).start()
         return True
 
@@ -155,11 +134,11 @@ def main():
     root.mkdir()
     linux_root = subprocess.check_output(["wsl.exe", "--distribution", arguments.distribution, "--exec", "wslpath", "-a", "-u", str(root)], text=True).strip()
     environment = {key: value for key, value in os.environ.items() if not any(part in key.upper() for part in ("API_KEY", "TOKEN", "SECRET", "PASSWORD", "AUTH", "PROXY", "CODEX", "CLAUDE", "ANTHROPIC"))}
-    for name in ("temp", "appdata", "localappdata", "webview", "claude", "codex", "workspace", "cache", "linux"):
+    for name in ("temp", "appdata", "appdata/data", "localappdata", "webview", "claude", "codex", "workspace", "cache", "linux"):
         (root / name).mkdir()
     environment.update({"TEMP": str(root / "temp"), "TMP": str(root / "temp"), "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUTF8": "1", "NODE_DISABLE_COMPILE_CACHE": "1"})
-    processes = []
     transports = []
+    ssh_fixtures = []
     chrome = None
     app = None
     mock = None
@@ -280,21 +259,26 @@ def main():
                 transport = paramiko.Transport(stream)
                 transports.append(transport)
                 transport.add_server_key(host_key)
-                transport.start_server(server=SshFixture(arguments.distribution, processes, root))
+                fixture = SshFixture()
+                ssh_fixtures.append(fixture)
+                transport.start_server(server=fixture)
 
         threading.Thread(target=accept_ssh, daemon=True).start()
+        for tab in (902, 903):
+            drive({"action": "ssh", "tab": tab, "port": ssh_port, "fingerprint": fingerprint})
+            wait_until(lambda: "STERM_SSH_READY> " in terminal_text(tab))
+            marker = "SSH_TERMINAL_ONLY_" + str(tab)
+            native(tab, marker + "\r")
+            wait_until(lambda: marker in terminal_text(tab))
+            assert ssh_fixtures[-1].requests == ["session", "pty", "shell"], ssh_fixtures[-1].requests
+            assert not any(row["tabId"] == tab for row in drive({"action": "list"})["sessions"])
+        print("PASS SSH 仅请求原生终端并可输入，不启动辅助 exec 通道或注册 Agent。", flush=True)
         sessions = []
-        for tab, agent, kind in ((900, "claude", "WSL"), (901, "codex", "WSL"), (902, "claude", "SSH"), (903, "codex", "SSH")):
-            if kind == "WSL":
-                drive({"action": "shell", "tab": tab, "cwd": str(root / "workspace")})
-                time.sleep(1.5)
-                native(tab, "wsl --distribution " + arguments.distribution + " --cd '" + linux_root + "/workspace'\r")
-            else:
-                drive({"action": "ssh", "tab": tab, "port": ssh_port, "fingerprint": fingerprint})
+        for tab, agent, kind in ((900, "claude", "WSL"), (901, "codex", "WSL")):
+            drive({"action": "shell", "tab": tab, "cwd": str(root / "workspace")})
+            time.sleep(1.5)
+            native(tab, "wsl --distribution " + arguments.distribution + " --cd '" + linux_root + "/workspace'\r")
             wait_until(lambda: "STERM_LINUX_READY> " in terminal_text(tab))
-            if kind == "SSH":
-                native(tab, "cd '" + linux_root + "/workspace'\r")
-                time.sleep(0.2)
             native(tab, agent + "\r")
             row = wait_until(lambda: next((row for row in drive({"action": "list"})["sessions"] if row["tabId"] == tab), None))
             runtime = row["runtimeId"]
@@ -337,12 +321,12 @@ def main():
             chrome.call("Page.reload", {})
             chrome.until("document.querySelector('#agent-messages').innerText.includes('STERM_" + agent.upper() + "_B')")
             print("PASS " + kind + " " + agent + "：原生终端 → AgentHub → Chrome 流式与刷新 → 飞书卡片完成。", flush=True)
-        assert len({row["runtimeId"] for row in sessions}) == 4
+        assert len({row["runtimeId"] for row in sessions}) == 2
         for row in sessions:
             current = snapshot(row["runtimeId"])
             assert current["sessionId"] == row["sessionId"]
             assert not current["capabilities"]["send"]
-        assert sum(entry["path"] == "/open-apis/cardkit/v1/cards" for entry in cards) == 4
+        assert sum(entry["path"] == "/open-apis/cardkit/v1/cards" for entry in cards) == 2
         for row in sessions:
             tab, runtime, agent = row["tabId"], row["runtimeId"], row["agent"]
             original = snapshot(runtime)["sessionId"]
@@ -384,7 +368,7 @@ def main():
         time.sleep(0.3)
         native(current["tabId"], "\r")
         wait_until(lambda: any("已完成" in json.dumps(entry, ensure_ascii=False) and "/im/v1/messages" in entry["path"] for entry in cards[card_offset:]))
-        print("PASS SSH 进展卡片失败后的完成通知兜底。", flush=True)
+        print("PASS WSL 进展卡片失败后的完成通知兜底。", flush=True)
         drive({"action": "shell", "tab": 904, "shell": "cmd", "cwd": str(root / "workspace")})
         time.sleep(1.5)
         native(904, "wsl --distribution " + arguments.distribution + " --cd " + linux_root + "/workspace\r")
@@ -404,18 +388,6 @@ def main():
         wait_until(lambda:"STERM_CLAUDE_B" in json.dumps(snapshot(restarted["runtimeId"])))
         assert not any(row["runtimeId"] == previous for row in drive({"action":"list"})["sessions"])
         print("PASS Linux 同标签退出后重新启动替换旧 runtime。",flush=True)
-        current = sessions[-1]
-        mock_action("/hold/reset")
-        native(current["tabId"], "LONG_SSH_DISCONNECT")
-        time.sleep(0.3)
-        native(current["tabId"], "\r")
-        wait_until(lambda: snapshot(current["runtimeId"])["state"] == "running")
-        partial = snapshot(current["runtimeId"])
-        assert not any(turn.get("state") == "completed" and turn.get("id") == partial["turnId"] for turn in partial["turns"])
-        transports[-1].close()
-        wait_until(lambda: not any(row["tabId"] == current["tabId"] for row in drive({"action": "list"})["sessions"]))
-        mock_action("/hold/release")
-        print("PASS SSH 生成中断线撤销会话，不伪造回合完成。", flush=True)
         for tab in (902, 903):
             drive({"action": "ssh_close", "tab": tab})
         for tab in (900, 901):
@@ -440,7 +412,7 @@ print(json.dumps(remaining))
             result = subprocess.check_output(["wsl.exe", "--distribution", arguments.distribution, "--exec", "python3", "-B", "-c", process_probe], text=True, creationflags=CREATE_NO_WINDOW)
             return not json.loads(result)
         wait_until(no_linux_processes,15)
-        print("PASS 四会话隔离、关闭失效与 Linux 辅助资源清理。", flush=True)
+        print("PASS WSL 会话隔离、关闭失效与 Linux 辅助资源清理。", flush=True)
     finally:
         if sys.exc_info()[0]:
             for tab in (900, 901, 902, 903, 904):
@@ -462,12 +434,6 @@ print(json.dumps(remaining))
             transport.close()
         if ssh_listener:
             ssh_listener.close()
-        for process in processes:
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.terminate()
-                process.wait(timeout=5)
         if endpoint:
             try:
                 mock_action("/shutdown")

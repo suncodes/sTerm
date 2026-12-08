@@ -84,9 +84,9 @@ pub async fn prepare_arguments(app: &AppHandle, state: &State, tab: u32, generat
     let binary = program.clone();
     let version = tokio::task::spawn_blocking(move || Command::new(binary).arg("--version").creation_flags(0x0800_0000).output())
         .await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+    if !version.status.success() { return Err(format!("无法读取 {agent} 版本")); }
     let version = String::from_utf8_lossy(&version.stdout);
-    let supported = if agent == "claude" { "2.1.322" } else { "0.170.0" };
-    if !version.split_whitespace().any(|part| part == supported) { return Err(format!("Agent 模式当前验证版本为 {agent} {supported}，检测到 {}", version.trim())); }
+    super::compatibility::check(agent, &version)?;
     if let Some(ref id) = resume {
         if state.hub.has_session(agent, id) { return Err("此会话已经在当前 sTerm 中运行，请切换到已有会话".into()); }
     }

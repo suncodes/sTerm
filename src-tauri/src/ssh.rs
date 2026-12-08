@@ -417,7 +417,7 @@ impl State {
             let error = tokio::select! {
                 biased;
                 _ = cancelled => None,
-                result = run_session(options, size, files, prompts.clone(), &ready, input, app.clone(), id, generation) => result.err(),
+                result = run_session(options, size, files, prompts.clone(), &ready, input) => result.err(),
             };
             {
                 let mut connections = connections.lock().unwrap();
@@ -1037,9 +1037,6 @@ async fn run_session(
     prompts: Arc<Prompts>,
     ready: &AtomicBool,
     mut input: mpsc::Receiver<TerminalAction>,
-    app: Option<tauri::AppHandle>,
-    id: u32,
-    generation: u32,
 ) -> Result<(), String> {
     let stream = network(
         "连接 SSH 主机",
@@ -1073,7 +1070,6 @@ async fn run_session(
     };
     let mut client = result.map_err(|error| format!("SSH 握手失败：{}", error.0))?;
     let fingerprint = verified_fingerprint.lock().unwrap().take();
-    let environment = format!("ssh:{}@{}:{}", options.username, options.host, options.port);
     authenticate(
         &mut client,
         options,
@@ -1081,37 +1077,6 @@ async fn run_session(
         files.profile.zip(fingerprint),
     )
     .await?;
-
-    let mut shell_command = None;
-    if let Some(app) = &app {
-        if crate::agent_runtime::shell::enabled(app) {
-            let attached = async {
-                let bridge = network("打开 Agent 数据通道", client.channel_open_session()).await?;
-                network("启动 Linux Agent 接入", bridge.exec(true, crate::agent_runtime::linux::ssh_command())).await?;
-                let (mut receive, send) = bridge.split();
-                let (outgoing, mut output) = mpsc::channel::<Vec<u8>>(128);
-                let (incoming, input) = mpsc::channel::<Vec<u8>>(128);
-                tauri::async_runtime::spawn(async move {
-                    while let Some(data) = output.recv().await { if send.data_bytes(data).await.is_err() { break; } }
-                    let _ = send.eof().await;
-                });
-                tauri::async_runtime::spawn(async move {
-                    while let Some(message) = receive.wait().await {
-                        match message {
-                            ChannelMsg::Data { data } => { if incoming.send(data.to_vec()).await.is_err() { break; } }
-                            ChannelMsg::Close | ChannelMsg::Eof | ChannelMsg::Failure => break,
-                            _ => {}
-                        }
-                    }
-                });
-                crate::agent_runtime::linux::attach(app, id, generation, environment, input, outgoing, None).await
-            }.await;
-            match attached {
-                Ok(arguments) => shell_command = Some(arguments.into_iter().map(|argument|format!("'{}'",argument.replace('\'',"'\\''"))).collect::<Vec<_>>().join(" ")),
-                Err(_) => { let _ = prompts.send(Event::Notice { message: "此 SSH 会话的 Agent 正文接入不可用；需要 Linux、Python 3.9+、bash 和额外 exec 通道，终端仍可使用。".into() }); }
-            }
-        }
-    }
 
     let mut channel = network("打开 SSH 通道", client.channel_open_session()).await?;
     network(
@@ -1128,8 +1093,7 @@ async fn run_session(
     )
     .await?;
     network("请求远端终端", await_channel_reply(&mut channel, &prompts)).await?;
-    if let Some(command) = shell_command { network("启动远端 Shell", channel.exec(true, format!("exec {command}"))).await?; }
-    else { network("启动远端 Shell", channel.request_shell(true)).await?; }
+    network("启动远端 Shell", channel.request_shell(true)).await?;
     network(
         "启动远端 Shell",
         await_channel_reply(&mut channel, &prompts),

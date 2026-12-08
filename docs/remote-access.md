@@ -8,7 +8,7 @@
 
 以下接管、快捷键和尺寸同步说明适用于原终端模式。
 
-sTerm 内置 SSH 标签在认证成功后也按统一权限出现在网页终端列表，支持画面、接管、尺寸同步及断线取消分享；登录、指纹与 MFA 提示只在电脑端处理。WSL 和受支持的 SSH Linux Agent 可额外分享只读正文页面，接入入口及版本见 [Agent 模式](agent-mode.md#wsl--ssh-linux-正文)。
+sTerm 内置 SSH 标签在认证成功后也按统一权限出现在网页终端列表，支持画面、接管、尺寸同步及断线取消分享；登录、指纹与 MFA 提示只在电脑端处理。Agent 正文仅支持 Windows 与 WSL；WSL 页面当前只读，SSH 暂不接入正文，接入入口及版本见 [Agent 模式](agent-mode.md#wsl-linux-正文)。
 
 ## 分阶段能力
 

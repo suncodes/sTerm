@@ -2,6 +2,8 @@
 
 日期：2026-11-27。当前验证版本为 Claude Code 2.1.322、Codex CLI 0.170.0，接入 Windows 原生 CLI；Pi 沿用终端模式。页面与入口按 [已确认原型](agent-mode-prototype.md) 调整。
 
+当前 Agent 正文支持 Windows 与 WSL；SSH 仅提供原始终端分享和已有原生状态识别，暂不接入网页 Agent 正文或飞书正文进展。
+
 ## 使用
 
 1. 开启「设置 → 远程访问」，保留「设置 → 集成 → 自动接入终端中的 Claude / Codex」开启，然后在 sTerm 的 PowerShell 7、Windows PowerShell 或 CMD 中照常输入 claude / codex。仅需在群内查看正文时，也可以通过飞书实时进展启用本地接入。 [飞书实时进展](feishu-notifications.md#实时进展)
@@ -18,21 +20,44 @@
 
 新建 PowerShell 标签页时，若 `agent-shell.ps1` 无法加载并提示「在此系统上禁止运行脚本」，请先检查当前会话的执行策略。 [PowerShell 脚本执行策略排查](../KNOWN_ISSUES.md#powershell-禁止运行-agent-初始化脚本)
 
+## CLI 版本兼容规则
+
+Windows 与 WSL 共用最低版本判断，按语义版本比较；高于下限的版本不因未列入测试记录而被拒绝。低于下限或版本无法识别时提示原因，自动接入保留原生 CLI。
+
+| Agent | 最低版本 | 接入必需能力与依据 |
+| --- | --- | --- |
+| Claude Code | 2.1.287 | [官方更新记录](https://github.com/anthropics/claude-code/blob/v2.1.287/CHANGELOG.md)首次加入 Claude Mods；[该版类型声明](https://github.com/anthropics/claude-code/blob/v2.1.287/mods/types/claude-code.d.ts)提供会话身份、历史、流式事件、HTTP 与时钟接口 |
+| Codex CLI | 0.145.0 | `--remote`、令牌认证以及 `thread/items/list` 的 `ThreadItemEntry` 返回格式；[0.145.0 发布记录](https://github.com/openai/codex/releases/tag/rust-v0.145.0)、[该版历史协议](https://github.com/openai/codex/blob/rust-v0.145.0/codex-rs/app-server-protocol/src/protocol/v2/thread.rs) |
+
+Codex 的令牌摘要认证在 0.121.0 加入，`thread/items/list` 在 0.143.0 加入，但 0.143.0 / 0.144.0 的历史条目格式尚未包含当前适配器使用的回合身份封装；带该封装的分页历史在 0.145.0 提供，因此下限取 0.145.0，而非本机测试版本。
+
+下限表示所需接口已经引入，不代表区间内每个发行版均已完成实测，也不保证未来协议破坏性变化自动兼容。现有启动、协议握手与会话绑定仍检查实际结果。当前实测版本为 Windows Claude 2.1.322 / Codex 0.170.0、Linux Claude 2.1.322 / Codex 0.173.0；Linux 的结构化网页交互仍为只读。
+
 ## 启动兼容范围
 
-### WSL / SSH Linux 正文
+### 新环境要求
 
-本轮新增 Linux 正文接入，已在 Ubuntu 24.04 x86_64、Python 3.12、Claude Code 2.1.322 与 Codex CLI 0.173.0 上隔离验证。Linux 启动包装要求 Python 3.9+ 与 bash；其他 Agent 版本继续原生 CLI，并提示未接入原因。
+| 环境 | 当前接入要求 | 新环境常见失败点 |
+| --- | --- | --- |
+| Windows | PowerShell 7、Windows PowerShell 或 CMD；sTerm 可定位原生 Claude / Codex exe；CLI 登录或模型配置可用，应用数据目录与本机 loopback 通信可用 | 安装或 PATH 调整后旧 sTerm 进程仍继承旧环境、Shell 只有函数或别名但找不到原生 exe、PowerShell 执行策略或组织策略禁止包装脚本 |
+| WSL | 可用发行版，`wsl --exec` 能运行 Python 3.9+，具备 bash；Linux 原生 CLI 及自身依赖可用；用户运行时目录可写，Linux loopback 通信可用 | 最小发行版缺少 Python / bash、CLI 或 Node 只在 `.bashrc` / nvm / conda 初始化后可见、WSL 命令误命中 Windows CLI、自定义启动参数或嵌套 Shell 绕过包装 |
+
+Windows 接入当前从 sTerm 进程的环境查找原生程序；WSL 辅助进程从 `wsl --exec python3` 的环境启动，交互 bash 随后才加载 `.bashrc`。因此仅在交互终端中运行成功，不能保证辅助进程也能找到相同 CLI、Node 或配置。当前不是零配置兼容任意新环境；不应通过升级 Agent 或降低最低版本代替环境检查。
+
+已验证的 Linux 环境为 Ubuntu 24.04 x86_64 / Python 3.12；更多发行版、架构及 nvm / conda 组合尚未全部验收。最低 CLI 版本只代表所需接口已经引入，新版本仍可能改变协议或行为。接入需启用自动接入，以及远程访问或飞书实时进展；网页另需分享权限。环境不满足时使用原生终端。
+
+### WSL Linux 正文
+
+本轮新增 Linux 正文接入，已在 Ubuntu 24.04 x86_64、Python 3.12、Claude Code 2.1.322 与 Codex CLI 0.173.0 上隔离验证。Linux 启动包装要求 Python 3.9+ 与 bash，CLI 最低版本遵循上述规则；不满足接入条件时继续原生 CLI，并提示未接入原因。
 
 - WSL：更新应用后新建 PowerShell 或 CMD 标签，输入 `wsl`，或 `wsl -d Ubuntu-24.04 --cd /work/project`；进入受控 bash 后照常输入 `claude` / `codex`。应用不修改 Linux 的 Shell profile 或全局 PATH。旧版 WSL 的目录差异由 Linux Shell 内切换目录处理。
-- SSH：在 sTerm 内置 SSH 连接中新建或重新连接标签。服务器允许额外 exec 通道、具备 Python 3.9+ 与 bash 时自动加载会话级包装；认证与 MFA 仍只在电脑端处理。辅助进程不可用时保留普通终端和终端分享。
 - 开启自动接入，并启用远程访问或飞书实时进展后，通过上述包装启动 / 恢复的会话可以提供正文。网页查看还需允许分享，飞书另按通知设置判断。
-- 首期 Linux Agent 页面为只读；原生终端继续支持输入和审批，网页不提供结构化发送、停止、审批、模型或权限操作。SSH 原始终端仍可按分享权限接管；飞书 SSH 续问暂不支持。
+- WSL Agent 页面为只读；原生终端继续支持输入和审批，网页不提供结构化发送、停止、审批、模型或权限操作。
 - 会话最近历史来自所在环境的原生接口，支持原生新建 / 清空和恢复后的身份切换。Linux Claude 不向 Windows 传入本地文件路径来读取历史；完整历史分页与附件不在本期范围。
 - 辅助资源在 Linux 用户的 `~/.local/share/sterm/runtime/<随机标识>` 内，正常退出时清理本次资源。Codex 后端由对应终端的辅助进程持有，不连接 Windows app-server，也不接管已有 daemon。
 - `wsl.exe` 完整路径、直接调用 Linux 可执行文件绕过函数、外部 `ssh.exe`、嵌套 SSH 和 tmux / screen 的自动接入不在首期保证范围。已有未接入进程需退出后通过包装恢复。
 
-受控 SSH、Chrome、飞书模拟投递的实际结果与未执行项见 [测试记录](wsl-ssh-agent/06-测试记录.md)。
+SSH 当前使用服务器原生 Shell，不再投放 Agent 辅助进程、请求额外 exec 通道或注入 Agent 包装；原始终端仍可按分享权限接管。重新构建后需重连 SSH 才使用该行为。先前 SSH 正文的受控实验保留为历史记录，实际结果及未执行项见 [测试记录](wsl-ssh-agent/06-测试记录.md)。
 
 ### Windows 原生 CLI
 
@@ -83,7 +108,7 @@ Claude 追加提示只表示原生接受，不保证已经执行；Codex 的队�
 
 sTerm 复用一个对外网页入口、配对 Cookie、访问码、Origin 校验及隧道。内部有一个 Shell 启动桥、一个共用 Claude Mod 桥，以及一个供多个 Codex thread 使用的认证 loopback app-server；浏览器不直接访问这些端口。
 
-Windows 启动包装生成在应用数据目录 agent-runtime/shell，通过当前 Shell 的函数或局部 PATH 加载。凭据绑定当前 sTerm 实例、终端标签和代际；退出后失效。WSL 的 `wsl` 包装通过独立进程管道加载 Linux 会话包装；内置 SSH 通过同一认证连接的独立 exec 通道加载。直接输入完整 exe 路径或外部 SSH 不经过这些入口。
+Windows 启动包装生成在应用数据目录 agent-runtime/shell，通过当前 Shell 的函数或局部 PATH 加载。凭据绑定当前 sTerm 实例、终端标签和代际；退出后失效。WSL 的 `wsl` 包装通过独立进程管道加载 Linux 会话包装。SSH 不加载 Agent 包装。直接输入完整 exe 路径或外部 SSH 不经过这些入口。
 
 Claude Mod 位于 agent-runtime/claude/<runtimeId>，本次启动通过 --plugin-dir 加载；桥接令牌通过独立子进程环境传入。Codex 后端使用认证令牌，命令行仅传摘要；每个 TUI 使用独立 runtime 令牌接入本机代理，代理持有上游令牌。模型 API Key 不发给网页。
 

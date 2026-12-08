@@ -32,12 +32,8 @@ impl LinuxState {
     }
 }
 
-pub(crate) fn ssh_command() -> String {
-    format!("python3 -u -c 'import base64;exec(base64.b64decode(\"{}\"))'", STANDARD.encode(SOURCE))
-}
-
-pub(crate) async fn attach(app: &AppHandle, tab: u32, generation: u32, environment: String, input: mpsc::Receiver<Vec<u8>>, output: mpsc::Sender<Vec<u8>>, cwd: Option<String>) -> Result<Vec<String>, String> {
-    let connection = Connection::start(app.clone(), tab, generation, environment, input, output);
+async fn attach(app: &AppHandle, tab: u32, generation: u32, input: mpsc::Receiver<Vec<u8>>, output: mpsc::Sender<Vec<u8>>, cwd: Option<String>) -> Result<Vec<String>, String> {
+    let connection = Connection::start(app.clone(), tab, generation, "wsl".into(), input, output);
     app.state::<State>().linux.insert(connection.clone());
     let directory = if cfg!(debug_assertions) { std::env::var("STERM_DEV_LINUX_DIR").ok() } else { None };
     let result = async {
@@ -96,7 +92,7 @@ pub(super) async fn wsl(app: &AppHandle, tab: u32, generation: u32, request: Wsl
         }
         let _ = process.wait().await;
     });
-    let shell = attach(app, tab, generation, "wsl".into(), input, output, cwd).await?;
+    let shell = attach(app, tab, generation, input, output, cwd).await?;
     let mut arguments = options;
     arguments.push("--exec".into()); arguments.extend(shell);
     Ok(json!({"args":arguments}))
@@ -104,7 +100,6 @@ pub(super) async fn wsl(app: &AppHandle, tab: u32, generation: u32, request: Wsl
 
 fn live(connection: &Connection) -> bool {
     connection.app.state::<crate::AppState>().ptys.has_generation(connection.tab, connection.generation)
-        || connection.app.state::<crate::ssh::State>().has_generation(connection.tab, connection.generation)
 }
 
 async fn launch(connection: &Arc<Connection>, body: &Value) -> Result<Value, String> {
@@ -123,8 +118,7 @@ async fn launch(connection: &Arc<Connection>, body: &Value) -> Result<Value, Str
         else if shell::interactive_claude(&args) { Some(shell::Options { cwd:cwd.into(), tui:args.clone(), ..Default::default() }) } else { None };
     let Some(ref mut options) = options else { return Ok(json!({"passthrough":true,"program":program,"message":"当前参数未接入 Linux Agent 正文模式"})); };
     let version = inspected["version"].as_str().unwrap_or_default();
-    let supported: &[&str] = if agent == "claude" { &["2.1.322"] } else { &["0.173.0"] };
-    if !version.split_whitespace().any(|part|supported.contains(&part)) { return Ok(json!({"passthrough":true,"program":program,"message":format!("Linux Agent 版本尚未验证：{version}")})); }
+    if let Err(message) = super::compatibility::check(agent, version) { return Ok(json!({"passthrough":true,"program":program,"message":message})); }
     let location = connection.call("inspect", json!({"agent":agent,"cwd":options.cwd,"baseCwd":cwd})).await?;
     let cwd = location["cwd"].as_str().ok_or("缺少 Linux 工作目录")?;
     let ready = connection.ready.lock().unwrap().clone().ok_or("Linux 接入未就绪")?;

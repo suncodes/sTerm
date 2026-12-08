@@ -4,6 +4,7 @@ mod interactions;
 mod presentation;
 pub(crate) mod hub;
 mod bridge;
+mod compatibility;
 mod claude_history;
 mod history;
 pub(crate) mod linux;

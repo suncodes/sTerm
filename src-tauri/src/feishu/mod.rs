@@ -489,7 +489,7 @@ impl State {
     }
 
     async fn submit(&self, app: &AppHandle, revision: u64, key: SessionKey, text: String) -> Result<(), String> {
-        if app.state::<crate::ssh::State>().has_generation(key.id, key.generation) { return Err("SSH Agent 当前仅支持正文查看，请在原终端继续操作".into()); }
+        if app.state::<crate::ssh::State>().has_generation(key.id, key.generation) { return Err("SSH 会话暂不支持飞书续问，请在原终端继续操作".into()); }
         let request = Uuid::new_v4();
         let input_revision = app.state::<AppState>().ptys.input_revision(key.id, key.generation)
             .map_err(|_| "原会话已失效")?;
