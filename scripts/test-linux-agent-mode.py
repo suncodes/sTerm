@@ -17,6 +17,7 @@ import urllib.request
 import uuid
 
 import paramiko
+import psutil
 import websocket
 from test_agent_sessions import terminal_screen
 
@@ -166,6 +167,35 @@ def main():
         code = "import urllib.request;urllib.request.urlopen(" + repr(endpoint + route) + ").close()"
         subprocess.run(["wsl.exe", "--distribution", arguments.distribution, "--exec", "python3", "-B", "-c", code], check=True, creationflags=CREATE_NO_WINDOW)
 
+    def web_request(path, body=None):
+        return chrome.evaluate("(async()=>{const r=await fetch(" + json.dumps(path) + ",{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(" + json.dumps(body) + ")});return {status:r.status,body:await r.json()}})()")
+
+    def web_command(runtime, action, **arguments):
+        current = snapshot(runtime)
+        command = {"id": uuid.uuid4().hex, "runtimeId": runtime, "sessionId": current["sessionId"],
+            "generation": current["generation"], "settingsRevision": current["settingsRevision"], "action": action, **arguments}
+        result = web_request("/api/agents/command", command)
+        assert result["status"] == 200, result
+        def confirmed():
+            receipt = web_request("/api/agents/" + runtime + "/commands/" + command["id"])["body"]
+            assert receipt["status"] not in ("rejected", "failed"), receipt
+            return receipt["status"] == "accepted"
+        wait_until(confirmed)
+        return command
+
+    def select(runtime):
+        chrome.until("Boolean(document.querySelector('[data-runtime=" + json.dumps(runtime) + "]'))")
+        chrome.evaluate("document.querySelector('[data-runtime=" + json.dumps(runtime) + "]').click()")
+        chrome.until("!document.querySelector('#agent-draft').disabled")
+
+    def prompt(text):
+        chrome.until("!document.querySelector('#agent-draft').disabled")
+        chrome.evaluate("document.querySelector('#agent-draft').value=" + json.dumps(text) + ";document.querySelector('#agent-draft').dispatchEvent(new Event('input'));document.querySelector('#agent-composer').requestSubmit();true")
+        chrome.until("document.querySelector('#agent-draft').value===''")
+
+    def settled(runtime):
+        return wait_until(lambda: snapshot(runtime)["state"] in ("idle", "interrupted", "failed") and not snapshot(runtime)["interactions"])
+
     cards = []
     feishu_fault = {"create": False}
     try:
@@ -174,9 +204,9 @@ def main():
                                 env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW)
         wait_until(lambda: (root / "mock-endpoint.json").exists(), 15)
         endpoint = json.loads((root / "mock-endpoint.json").read_text())["endpoint"]
-        (root / "claude/settings.json").write_text(json.dumps({"model": "haiku", "theme": "dark", "autoUpdates": False, "quietStartup": True}), encoding="utf-8")
+        (root / "claude/settings.json").write_text(json.dumps({"permissions":{"defaultMode":"default"},"model": "haiku", "theme": "dark", "autoUpdates": False, "quietStartup": True}), encoding="utf-8")
         (root / "claude/.claude.json").write_text(json.dumps({"hasCompletedOnboarding": True, "hasTrustDialogAccepted": True,
-            "customApiKeyResponses": {"approved": ["isolated-placeholder"], "rejected": []},
+            "customApiKeyResponses": {"approved": ["isolated-placeholder"], "rejected": []}, "hasSeenAutoDefaultNudge":True,"hasResetAutoModeOptInForDefaultOffer":True,
             "projects": {linux_root + "/workspace": {"hasTrustDialogAccepted": True}},
             "officialMarketplaceAutoInstallAttempted": True, "officialMarketplaceAutoInstalled": False,
             "officialMarketplaceAutoInstallRetryCount": 100, "officialMarketplaceAutoInstallNextRetryTime": 4102444800000}), encoding="utf-8")
@@ -285,7 +315,7 @@ def main():
             row = wait_until(lambda: next((row for row in drive({"action": "list"})["sessions"] if row["tabId"] == tab), None))
             runtime = row["runtimeId"]
             sessions.append(row)
-            drive({"action": "share", "runtimeId": runtime, "shared": True, "control": True})
+            drive({"action": "share", "runtimeId": runtime, "shared": True, "control": False})
             if agent == "codex":
                 def codex_ready():
                     screen = terminal_screen(root, tab)
@@ -310,8 +340,8 @@ def main():
             chrome.until("Boolean(document.querySelector('[data-runtime=" + json.dumps(runtime) + "]'))")
             chrome.evaluate("document.querySelector('[data-runtime=" + json.dumps(runtime) + "]').click()")
             chrome.until("document.querySelector('#agent-messages').innerText.includes(" + json.dumps(marker) + ")")
-            assert not snapshot(runtime)["capabilities"]["send"]
-            assert snapshot(runtime)["readOnly"]
+            assert snapshot(runtime)["capabilities"]["send"]
+            assert not snapshot(runtime)["readOnly"]
             assert chrome.evaluate("document.querySelector('#agent-draft').disabled")
             denied = chrome.evaluate("(async()=>{const response=await fetch('/api/agents/command',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(" + json.dumps({"id": "readonly-" + str(tab), "runtimeId": runtime, "generation": 2, "sessionId": row["sessionId"], "action": "sendText", "text": "must not run"}) + ")});return response.status})()")
             assert denied == 409
@@ -327,7 +357,7 @@ def main():
         for row in sessions:
             current = snapshot(row["runtimeId"])
             assert current["sessionId"] == row["sessionId"]
-            assert not current["capabilities"]["send"]
+            assert current["capabilities"]["send"]
         assert sum(entry["path"] == "/open-apis/cardkit/v1/cards" for entry in cards) == 2
         for row in sessions:
             tab, runtime, agent = row["tabId"], row["runtimeId"], row["agent"]
@@ -363,6 +393,124 @@ def main():
             assert not any(marker == item.get("text") for item in snapshot(runtime)["items"])
             assert any("LONG_" in item.get("text", "") for item in snapshot(runtime)["items"])
             print("PASS 原生 " + agent + " 会话切换与历史恢复，tab=" + str(tab), flush=True)
+        for row in sessions:
+            runtime, tab, agent = row["runtimeId"], row["tabId"], row["agent"]
+            drive({"action": "share", "runtimeId": runtime, "shared": True, "control": True})
+            select(runtime)
+            prompt("WEB_WSL_" + agent.upper())
+            settled(runtime)
+            assert any(item.get("text") == "WEB_WSL_" + agent.upper() for item in snapshot(runtime)["items"])
+            mock_action("/hold/reset")
+            prompt("LONG_WSL_STOP_" + agent.upper())
+            wait_until(lambda: snapshot(runtime)["state"] == "running")
+            chrome.until("!document.querySelector('#agent-stop').disabled")
+            chrome.evaluate("document.querySelector('#agent-stop').click()")
+            settled(runtime)
+            mock_action("/hold/release")
+            print("PASS WSL " + agent + " 网页发送与停止原生回合。", flush=True)
+
+            prompt("APPROVAL_WSL_" + agent.upper())
+            interaction = wait_until(lambda: next(iter(snapshot(runtime)["interactions"]), None))
+            assert interaction["kind"] == "approval", interaction
+            chrome.until("Boolean(document.querySelector('[data-interaction-decision]'))")
+            # 跨过一次 24 秒长轮询；审批等待不能阻止宿主和其他会话同步。
+            deadline = time.monotonic() + 31
+            while time.monotonic() < deadline:
+                assert any(item["id"] == interaction["id"] for item in snapshot(runtime)["interactions"])
+                time.sleep(0.5)
+            chrome.call("Page.reload", {})
+            chrome.until("Boolean(document.querySelector('[data-interaction-decision]'))")
+            chrome.evaluate("Array.from(document.querySelectorAll('[data-interaction-decision]')).find(b=>b.textContent.includes('批准一次')).click()")
+            settled(runtime)
+            if agent == "claude":
+                assert (root / "workspace" / "APPROVAL_WSL_CLAUDE.txt").exists()
+            else:
+                assert any("STERM_APPROVAL" in item.get("text", "") for item in snapshot(runtime)["items"])
+            stale = web_request("/api/agents/command", {"id":uuid.uuid4().hex,"runtimeId":runtime,"sessionId":snapshot(runtime)["sessionId"],
+                "generation":row["generation"],"action":"respondInteraction","requestId":interaction["id"],"response":{"decision":"accept"}})
+            assert stale["status"] == 409, stale
+            print("PASS WSL " + agent + " 审批等待超过 30 秒、原生执行及迟到回复拒绝。", flush=True)
+
+            prompt("APPROVAL_NATIVE_WSL_" + agent.upper())
+            wait_until(lambda: bool(snapshot(runtime)["interactions"]))
+            time.sleep(1)
+            native(tab, "\r" if agent == "claude" else "y")
+            settled(runtime)
+            print("PASS WSL " + agent + " 终端审批后网页同步关闭。", flush=True)
+
+            prompt("APPROVAL_RACE_WSL_" + agent.upper())
+            race = wait_until(lambda: next(iter(snapshot(runtime)["interactions"]), None))
+            current = snapshot(runtime)
+            commands = [{"id":uuid.uuid4().hex,"runtimeId":runtime,"sessionId":current["sessionId"],"generation":row["generation"],
+                "action":"respondInteraction","requestId":race["id"],"response":{"decision":decision}}
+                for decision in (("allow","deny") if agent == "claude" else ("accept","cancel"))]
+            statuses = chrome.evaluate("Promise.all(" + json.dumps(commands) + ".map(c=>fetch('/api/agents/command',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(c)}).then(r=>r.status)))")
+            assert statuses[0] == 200 and statuses[1] in (200,409), statuses
+            settled(runtime)
+            receipts = [web_request("/api/agents/" + runtime + "/commands/" + command["id"])["body"] for command, status in zip(commands,statuses) if status == 200]
+            wait_until(lambda: all(web_request("/api/agents/" + runtime + "/commands/" + receipt["id"])["body"]["status"] in ("accepted","rejected") for receipt in receipts))
+            assert sum(web_request("/api/agents/" + runtime + "/commands/" + receipt["id"])["body"]["status"] == "accepted" for receipt in receipts) == 1
+            print("PASS WSL " + agent + " 并发审批只确认一个回答。", flush=True)
+
+            if agent == "codex":
+                drive({"action":"codex_mode","runtimeId":runtime,"mode":"plan"})
+            prompt("QUESTION_WSL_" + agent.upper())
+            question = wait_until(lambda: next(iter(snapshot(runtime)["interactions"]), None))
+            assert question["kind"] == "question", question
+            chrome.until("Boolean(document.querySelector('#interaction-form'))")
+            if agent == "claude":
+                chrome.evaluate("document.querySelectorAll('input[name=q0]')[1].click();document.querySelectorAll('input[name=q1]')[0].click();document.querySelectorAll('input[name=q1]')[1].click();document.querySelector('[data-question-nav=\"1\"]').click();document.querySelector('#interaction-form').requestSubmit();true")
+            else:
+                chrome.evaluate("document.querySelectorAll('input[name=q0]')[1].click();document.querySelector('#interaction-form').requestSubmit();true")
+            settled(runtime)
+            if agent == "codex":
+                drive({"action":"codex_mode","runtimeId":runtime,"mode":"default"})
+            print("PASS WSL " + agent + " 网页结构化问答。", flush=True)
+
+            prompt("APPROVAL_CANCEL_WSL_" + agent.upper())
+            wait_until(lambda: bool(snapshot(runtime)["interactions"]))
+            web_command(runtime, "stopTurn", turnId=snapshot(runtime)["turnId"])
+            settled(runtime)
+            drive({"action":"share","runtimeId":runtime,"shared":True,"control":False})
+            chrome.until("document.querySelector('#agent-draft').disabled")
+            denied = web_request("/api/agents/command", {"id":uuid.uuid4().hex,"runtimeId":runtime,"sessionId":snapshot(runtime)["sessionId"],
+                "generation":row["generation"],"action":"sendText","text":"must not run"})
+            assert denied["status"] == 409, denied
+            drive({"action":"share","runtimeId":runtime,"shared":True,"control":True})
+            select(runtime)
+            chrome.call("Page.reload", {})
+            chrome.until("!document.querySelector('#agent-draft').disabled")
+            print("PASS WSL " + agent + " 等待期间停止、撤权拒绝和刷新恢复。", flush=True)
+
+            if agent == "claude":
+                current = snapshot(runtime)
+                other_model = next(model for model in current["models"] if model == "sonnet")
+                web_command(runtime,"setModel",model=other_model)
+                assert other_model in snapshot(runtime)["model"], snapshot(runtime)["model"]
+                prompt("WEB_MODEL_WSL_CLAUDE")
+                settled(runtime)
+                requests = json.loads((root / "mock-requests.json").read_text(encoding="utf-8"))
+                assert any("messages" in request and "sonnet" in request.get("model", "") for request in requests)
+                # session.model 返回解析后的完整模型名；config.set 接受原生目录中的别名。
+                web_command(runtime,"setModel",model="haiku")
+                print("PASS WSL Claude 原生模型切换。", flush=True)
+
+        codex_runtime = sessions[1]["runtimeId"]
+        select(codex_runtime)
+        web_command(codex_runtime,"setModel",model="gpt-6.2-sol")
+        assert snapshot(codex_runtime)["model"] == "gpt-6.2-sol"
+        options = snapshot(codex_runtime)["permissions"]["options"]
+        workspace = next(option for option in options if option["profile"] == ":workspace" and option["approvalPolicy"] == "on-request" and option["reviewer"] == "user" and option["allowed"])
+        web_command(codex_runtime,"setPermissions",profile=workspace["profile"],approvalPolicy=workspace["approvalPolicy"],reviewer=workspace["reviewer"])
+        web_command(codex_runtime,"setPolicy",sandbox="read-only",approvalPolicy="on-request")
+        web_command(codex_runtime,"queue",operation="add",text="WEB_WSL_QUEUE")
+        queued = wait_until(lambda: snapshot(codex_runtime)["queuedInputs"])
+        web_command(codex_runtime,"queue",operation="update",queueId=queued[0]["id"],text="WEB_WSL_QUEUE_CHANGED")
+        assert snapshot(codex_runtime)["queuedInputs"][0]["text"] == "WEB_WSL_QUEUE_CHANGED"
+        web_command(codex_runtime,"queue",operation="delete",queueId=queued[0]["id"])
+        assert not snapshot(codex_runtime)["queuedInputs"]
+        print("PASS WSL Codex 模型、原生权限与队列增改删。", flush=True)
+
         current = sessions[-1]
         card_offset = len(cards)
         feishu_fault["create"] = True
@@ -390,6 +538,24 @@ def main():
         wait_until(lambda:"STERM_CLAUDE_B" in json.dumps(snapshot(restarted["runtimeId"])))
         assert not any(row["runtimeId"] == previous for row in drive({"action":"list"})["sessions"])
         print("PASS Linux 同标签退出后重新启动替换旧 runtime。",flush=True)
+        for row in (restarted, sessions[1]):
+            runtime, tab = row["runtimeId"], row["tabId"]
+            drive({"action":"share","runtimeId":runtime,"shared":True,"control":True})
+            wait_until(lambda: snapshot(runtime)["capabilities"]["end"])
+            select(runtime)
+            mock_action("/hold/reset")
+            prompt("LONG_END_WSL_" + row["agent"].upper())
+            wait_until(lambda: snapshot(runtime)["state"] == "running")
+            current = snapshot(runtime)
+            stale_end = web_request("/api/agents/" + runtime + "/end", {"generation":current["generation"],"sessionId":"stale-session"})
+            assert stale_end["status"] == 409 and snapshot(runtime)["state"] != "exited", stale_end
+            ended = web_request("/api/agents/" + runtime + "/end", {"generation":current["generation"],"sessionId":current["sessionId"]})
+            assert ended["status"] == 200, ended
+            wait_until(lambda: snapshot(runtime)["state"] == "exited")
+            mock_action("/hold/release")
+            native(tab, "printf 'STERM_%s_SHELL_ALIVE\\n' WSL\r")
+            wait_until(lambda: "STERM_WSL_SHELL_ALIVE" in terminal_text(tab))
+            print("PASS WSL " + row["agent"] + " 网页结束 Agent 后保留 Shell。", flush=True)
         for tab in (902, 903):
             drive({"action": "ssh_close", "tab": tab})
         for tab in (900, 901):
@@ -450,6 +616,17 @@ print(json.dumps(remaining))
         if feishu:
             feishu.shutdown()
             feishu.server_close()
+        # wsl.exe 退出后，Windows 的会话宿主仍可能持有启动 cwd；仅回收本次目录中的孤儿宿主。
+        expected_cwd = os.path.normcase(str((root / "workspace").resolve()))
+        for process in psutil.process_iter(["pid", "name", "ppid"]):
+            try:
+                if process.info["name"].lower() != "wslhost.exe" or psutil.pid_exists(process.info["ppid"]):
+                    continue
+                if os.path.normcase(process.cwd()) == expected_cwd:
+                    process.terminate()
+                    process.wait(timeout=10)
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
         def remove_readonly(function, file, error):
             resolved = Path(file).resolve()
             resolved.relative_to(root.resolve())

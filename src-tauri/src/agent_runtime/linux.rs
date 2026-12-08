@@ -1,4 +1,4 @@
-use super::{codex::Client, protocol::{Batch, Event}, shell, transport::Connection, State};
+use super::{codex::Client, protocol::{Batch, Command, Event}, shell, transport::Connection, State};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -28,6 +28,28 @@ impl LinuxState {
 
     pub fn stop(&self) {
         for connection in std::mem::take(&mut *self.connections.lock().unwrap()).into_values() { connection.stop(); }
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) async fn codex_client(&self, tab: u32, generation: u32) -> Result<Arc<Client>, String> {
+        let connection = self.connections.lock().unwrap().get(&(tab, generation)).cloned().ok_or("WSL 会话已断开")?;
+        let backend = connection.codex.lock().await;
+        Ok(backend.as_ref().ok_or("Codex backend")?.client.clone())
+    }
+
+    pub async fn end(&self, app: &AppHandle, runtime: &str, generation: u32, session_id: &str, operations_epoch: u64) -> Result<(), String> {
+        let state = app.state::<State>();
+        let row = state.hub.snapshot(runtime, false)?;
+        let connection = self.connections.lock().unwrap().get(&(row.tab_id, row.generation)).cloned().ok_or("WSL 会话已断开")?;
+        let _guard = connection.launch.lock().await;
+        let current = state.hub.snapshot(runtime, true)?;
+        if current.generation != generation || current.session_id != session_id || !current.allow_control || !current.capabilities.end || ["exited","offline","connecting"].contains(&current.state.as_str()) { return Err("会话不可结束或已替换".into()); }
+        if !live(&connection) || !connection.runtimes.lock().unwrap().iter().any(|id| id == runtime) { return Err("原终端已关闭或替换".into()); }
+        state.hub.check_operations_epoch(operations_epoch)?;
+        connection.call("end", json!({"runtimeId":runtime})).await?;
+        state.hub.finish(runtime);
+        connection.retire_runtime(runtime).await;
+        Ok(())
     }
 }
 
@@ -149,7 +171,7 @@ async fn launch(connection: &Arc<Connection>, body: &Value) -> Result<Value, Str
     if ["claude","codex"].iter().any(|agent|state.hub.has_live_agent(connection.tab,connection.generation,agent)) { return Err("此终端已有 Agent 会话".into()); }
     if options.resume.as_ref().is_some_and(|id|state.hub.has_environment_session(agent,id,&environment)) { return Err("此会话已在同一环境的另一终端运行".into()); }
     state.hub.retire(connection.tab, connection.generation);
-    let (runtime, token) = state.hub.register_remote(agent, connection.tab, connection.generation, cwd.into(), environment);
+    let (runtime, token) = state.hub.register_remote(agent, connection.tab, connection.generation, cwd.into(), environment, false);
     connection.runtimes.lock().unwrap().push(runtime.clone());
     let result = async {
         let (arguments, env) = if agent == "claude" {
@@ -197,21 +219,31 @@ pub(super) async fn request(connection: &Arc<Connection>, message: &Value) -> Re
     let path = message["path"].as_str().ok_or("无效 Linux 请求")?;
     if path == "/launch" { return launch(connection, &message["body"]).await; }
     let state = connection.app.state::<State>();
-    if path == "/finish" {
+    if path == "/finish" || path == "/started" {
+        let _guard = connection.launch.lock().await;
         let runtime = message["body"]["runtimeId"].as_str().ok_or("缺少运行实例")?;
         if !connection.runtimes.lock().unwrap().iter().any(|owned|owned==runtime) { return Err("运行实例不属于当前终端".into()); }
-        state.hub.finish(runtime);
-        connection.retire_runtime(runtime).await;
+        if path == "/started" { state.hub.set_end_capability(runtime); }
+        else { state.hub.finish(runtime); connection.retire_runtime(runtime).await; }
         return Ok(json!({"ok":true}));
     }
     let parts: Vec<_> = path.trim_start_matches('/').split('/').collect();
-    if parts.len() != 3 || parts[0] != "bridge" { return Err("未知 Linux 接入请求".into()); }
+    if !(3..=4).contains(&parts.len()) || parts[0] != "bridge" { return Err("未知 Linux 接入请求".into()); }
     let runtime = parts[1];
     if !connection.runtimes.lock().unwrap().iter().any(|owned|owned==runtime)
         || !state.hub.authorize(runtime, message["token"].as_str().unwrap_or_default()) { return Err("Linux 会话凭据无效".into()); }
+    if parts.len() == 4 {
+        if parts[2] != "wait" { return Err("未知 Linux 接入请求".into()); }
+        return Ok(state.hub.wait_interaction(runtime, parts[3]).await);
+    }
     match parts[2] {
         "identity" => Ok(json!({"sessionId":state.hub.snapshot(runtime,false)?.session_id})),
-        "poll" => Ok(json!({"commands":[]})),
+        "poll" => Ok(json!({"commands":state.hub.bridge_commands(runtime)})),
+        "claim" => {
+            let command: Command = serde_json::from_value(message["body"].clone()).map_err(|_| "无效 Linux 命令")?;
+            state.hub.claim(runtime, &command)?;
+            Ok(json!({"ok":true}))
+        }
         "event" => {
             let batch: Batch = serde_json::from_value(message["body"].clone()).map_err(|_| "无效 Linux 事件")?;
             if batch.events.len() > 256 { return Err("Linux 事件批次过大".into()); }
@@ -225,7 +257,7 @@ pub(super) async fn request(connection: &Arc<Connection>, message: &Value) -> Re
             state.hub.apply_transcript(runtime, &batch.session_id, batch.previous_session_id.as_deref(), events, None)?;
             Ok(json!({"ok":true}))
         }
-        _ => Err("当前 Linux Agent 仅提供正文查看".into()),
+        _ => Err("未知 Linux 接入请求".into()),
     }
 }
 

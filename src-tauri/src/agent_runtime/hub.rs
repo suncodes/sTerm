@@ -29,6 +29,7 @@ struct Inner {
     records: HashMap<String, Record>,
     revision: u64,
     turn_starts: Option<mpsc::UnboundedSender<TurnStart>>,
+    operations_epoch: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,8 +95,8 @@ impl Hub {
         self.register_environment(agent, tab_id, generation, cwd, String::new(), false)
     }
 
-    pub(super) fn register_remote(&self, agent: &str, tab: u32, generation: u32, cwd: String, environment: String) -> (String, String) {
-        self.register_environment(agent, tab, generation, cwd, environment, true)
+    pub(super) fn register_remote(&self, agent: &str, tab: u32, generation: u32, cwd: String, environment: String, read_only: bool) -> (String, String) {
+        self.register_environment(agent, tab, generation, cwd, environment, read_only)
     }
 
     fn register_environment(&self, agent: &str, tab_id: u32, generation: u32, cwd: String, environment: String, read_only: bool) -> (String, String) {
@@ -122,7 +123,7 @@ impl Hub {
 
     pub fn list(&self, remote: bool) -> Value {
         let inner = self.inner.lock().unwrap();
-        let mut rows: Vec<_> = inner.records.values().filter(|r| (!remote || r.session.shared) && (!r.session.read_only || !r.session.session_id.is_empty())).map(|r| {
+        let mut rows: Vec<_> = inner.records.values().filter(|r| (!remote || r.session.shared) && (r.environment.is_empty() || !r.session.session_id.is_empty())).map(|r| {
             let s = &r.session;
             json!({"runtimeId":s.runtime_id,"sessionId":s.session_id,"tabId":s.tab_id,"generation":s.generation,
                 "agent":s.agent,"title":s.title,"cwd":s.cwd,"model":s.model,"state":s.state,
@@ -240,6 +241,23 @@ impl Hub {
         Ok(index.and_then(|index| record.pending.remove(index)))
     }
 
+    pub(super) async fn wait_interaction(&self, id: &str, request: &str) -> Value {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(24);
+        loop {
+            let notified = self.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            match self.interaction_command(id, request) {
+                Ok(Some(command)) => {
+                    if self.claim(id, &command).is_ok() { return json!({"command":command}); }
+                }
+                Err(_) => return json!({"resolved":true}),
+                _ => {}
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() { return json!({"waiting":true}); }
+        }
+    }
+
     pub fn submit(&self, command: Command, remote: bool) -> Result<Receipt, String> {
         let mut inner = self.inner.lock().unwrap();
         let record = inner.records.get_mut(&command.runtime_id).ok_or("会话已结束")?;
@@ -332,7 +350,7 @@ impl Hub {
 
     fn apply_checked(&self, id: &str, session_id: &str, previous: Option<&str>, mut events: Vec<Event>, transcript: Option<Transcript>) -> Result<(),String> {
         let mut inner = self.inner.lock().unwrap();
-        let Inner { records, revision, turn_starts } = &mut *inner;
+        let Inner { records, revision, turn_starts, .. } = &mut *inner;
         let current = records.get(id).ok_or("会话已结束")?;
         let environment = current.environment.as_str();
         let agent = current.session.agent.as_str();
@@ -483,6 +501,12 @@ impl Hub {
                         }});
                         super::presentation::upsert_value(&mut s.notices,json!({"id":format!("interaction:{id}"),"requestId":id,"agentId":interaction.agent_id,"title":interaction.title,"message":"原生请求已处理或撤回","localResponseSummary":summary,"severity":"info"}),32);
                     }
+                    // 原生已结束该请求：竞争中未领取的回答也必须终结，不能永远留在待确认。
+                    let answers = |command:&Command| matches!(&command.action, Action::RespondInteraction{request_id,..}|Action::RespondApproval{request_id,..} if request_id==&id);
+                    record.pending.retain(|command|!answers(command));
+                    for (command,receipt,_) in record.commands.values_mut() {
+                        if receipt.status=="pending" && answers(command) { receipt.status="rejected".into(); receipt.message=Some("审批已处理或失效".into()); }
+                    }
                     s.interactions.retain(|i|i.id!=id); s.approvals.retain(|a| a.id != id); if s.approvals.is_empty() && !s.interactions.iter().any(|i|i.blocking&&i.agent_id.is_empty()) && s.state == "waiting" { s.state = "running".into(); }
                 }
                 Event::Result { id, ok, message } => {
@@ -533,7 +557,15 @@ impl Hub {
 
     pub fn revoke_operations(&self) {
         let mut inner = self.inner.lock().unwrap();
+        inner.operations_epoch = inner.operations_epoch.wrapping_add(1);
         for record in inner.records.values_mut() { Self::cancel_pending(record, "浏览器授权已撤销"); }
+    }
+
+    pub(crate) fn operations_epoch(&self) -> u64 { self.inner.lock().unwrap().operations_epoch }
+
+    pub(crate) fn check_operations_epoch(&self, epoch: u64) -> Result<(), String> {
+        if self.operations_epoch() != epoch { return Err("浏览器授权已撤销".into()); }
+        Ok(())
     }
 
     pub fn claim(&self, runtime: &str, command: &Command) -> Result<(), String> {
@@ -670,7 +702,7 @@ impl Hub {
 
     pub fn is_alive(&self, id: &str) -> bool { self.inner.lock().unwrap().records.get(id).is_some_and(|record| record.session.state != "exited") }
 
-    pub(super) fn is_remote(&self, id: &str) -> bool {
+    pub(crate) fn is_remote(&self, id: &str) -> bool {
         self.inner.lock().unwrap().records.get(id).is_some_and(|record|!record.environment.is_empty())
     }
 
@@ -687,11 +719,57 @@ pub type SharedHub = Arc<Hub>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn writable_wsl_keeps_identity_authorization_and_native_interaction_boundaries() {
+        let hub = Arc::new(Hub::default());
+        let (id, _) = hub.register_remote("claude", 1, 2, "/work".into(), "wsl:ubuntu:1000".into(), false);
+        hub.share(&id, 2, true, true).unwrap();
+        assert!(hub.list(true)["sessions"].as_array().unwrap().is_empty());
+        hub.apply(&id, "native", vec![
+            Event::Ready { session_id:"native".into(), model:"mock".into(), models:vec![], capabilities:Capabilities { send:true, stop:true, approvals:true, ..Default::default() } },
+            Event::State { state:"waiting".into(), turn_id:"turn".into() },
+            Event::Interaction { interaction:Interaction { id:"permission-1".into(), kind:"approval".into(), blocking:true,
+                data:json!({"decisions":[{"value":"accept"}]}), ..Default::default() } },
+        ]).unwrap();
+        assert_eq!(hub.list(true)["sessions"].as_array().unwrap().len(), 1);
+        assert!(hub.snapshot(&id, true).unwrap().capabilities.send);
+        let command = Command { id:"answer".into(), runtime_id:id.clone(), generation:2, session_id:"native".into(), settings_revision:None,
+            action:Action::RespondInteraction { request_id:"permission-1".into(), response:json!({"decision":"accept"}) } };
+        hub.share(&id, 2, true, false).unwrap();
+        assert!(hub.submit(command.clone(), true).is_err());
+        hub.share(&id, 2, true, true).unwrap();
+        hub.submit(command.clone(), true).unwrap();
+        let mut competing = command.clone(); competing.id="competing-answer".into();
+        hub.submit(competing.clone(), true).unwrap();
+        assert!(hub.bridge_commands(&id).is_empty());
+        let reply = hub.wait_interaction(&id, "permission-1").await;
+        assert_eq!(reply["command"]["id"], "answer");
+        assert!(hub.claim(&id, &command).is_err());
+        hub.apply(&id, "native", vec![Event::Resolved { id:"permission-1".into() }]).unwrap();
+        assert_eq!(hub.receipt(&id, &competing.id, true).unwrap().status, "rejected");
+        assert!(hub.bridge_commands(&id).is_empty());
+        hub.apply(&id, "native", vec![Event::Result { id:command.id.clone(), ok:true, message:None }]).unwrap();
+        assert_eq!(hub.receipt(&id, &command.id, true).unwrap().status, "accepted");
+        assert_eq!(hub.wait_interaction(&id, "permission-1").await, json!({"resolved":true}));
+        let mut stale = command; stale.id = "stale-answer".into();
+        assert!(hub.submit(stale, true).is_err());
+        let send = Command { id:"send".into(), runtime_id:id.clone(), generation:2, session_id:"native".into(), settings_revision:None,
+            action:Action::SendText { text:"hello".into() } };
+        hub.submit(send.clone(), true).unwrap();
+        hub.share(&id, 2, true, false).unwrap();
+        assert!(hub.claim(&id, &send).is_err());
+        let epoch = hub.operations_epoch();
+        assert!(hub.check_operations_epoch(epoch).is_ok());
+        hub.revoke_operations();
+        assert!(hub.check_operations_epoch(epoch).is_err());
+    }
+
     #[test]
     fn linux_sessions_are_scoped_by_environment_and_reject_all_structured_operations() {
         let hub = Hub::default();
-        let (first, _) = hub.register_remote("codex", 1, 2, "/work".into(), "wsl:ubuntu:1000".into());
-        let (second, _) = hub.register_remote("codex", 3, 2, "/work".into(), "ssh:other".into());
+        let (first, _) = hub.register_remote("codex", 1, 2, "/work".into(), "wsl:ubuntu:1000".into(), true);
+        let (second, _) = hub.register_remote("codex", 3, 2, "/work".into(), "ssh:other".into(), true);
         assert!(hub.list(false)["sessions"].as_array().unwrap().is_empty());
         for runtime in [&first, &second] {
             hub.apply(runtime, "native", vec![Event::Ready { session_id:"native".into(), model:"probe".into(), models:vec![],
@@ -708,7 +786,7 @@ mod tests {
         assert!(!hub.has_session("codex","native"));
         assert!(hub.has_environment_session("codex","native","wsl:ubuntu:1000"));
         assert!(hub.has_environment_session("codex","native","ssh:other"));
-        let (third, _) = hub.register_remote("codex",5,2,"/work".into(),"wsl:ubuntu:1000".into());
+        let (third, _) = hub.register_remote("codex",5,2,"/work".into(),"wsl:ubuntu:1000".into(),true);
         assert!(hub.owned_in_environment(&third,"codex","native"));
         assert!(hub.apply(&third,"native",vec![Event::Ready{session_id:"native".into(),model:String::new(),models:vec![],capabilities:Capabilities::default()}]).is_err());
         assert!(!hub.owned_in_environment(&first,"codex","native"));

@@ -6,6 +6,7 @@ All notable changes to sTerm are documented in this file.
 
 ### Changed
 
+- Enable permission-controlled WSL Agent web input, stop, approvals, questions, native settings and Agent termination while preserving the Shell.
 - Replace the WSL Python bridge with bundled static Linux helpers and launch Agents using the actual terminal environment.
 - Limit structured Agent access to Windows and WSL; SSH retains terminal sharing and uses the server's native shell without deploying an Agent helper.
 

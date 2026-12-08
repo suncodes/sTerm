@@ -44,20 +44,7 @@ async fn event(State(hub): State<SharedHub>, Path(id): Path<String>, ConnectInfo
 
 async fn wait_interaction(State(hub): State<SharedHub>, Path((id, request)): Path<(String,String)>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap) -> Result<Json<Value>, StatusCode> {
     if !allowed(&hub, &id, &headers, peer) { return Err(StatusCode::UNAUTHORIZED); }
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(24);
-    loop {
-        let notified = hub.changed.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        match hub.interaction_command(&id, &request) {
-            Ok(Some(command)) => {
-                if hub.claim(&id, &command).is_ok() { return Ok(Json(json!({"command":command}))); }
-            }
-            Err(_) => return Ok(Json(json!({"resolved":true}))),
-            _ => {}
-        }
-        if tokio::time::timeout_at(deadline,notified).await.is_err() { return Ok(Json(json!({"waiting":true}))); }
-    }
+    Ok(Json(hub.wait_interaction(&id, &request).await))
 }
 
 impl Bridge {

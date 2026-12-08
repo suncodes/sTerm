@@ -120,6 +120,9 @@ def main():
             assert request["path"] == "/launch"
             runtime = str(uuid.uuid4())
             send({"type": "response", "id": request["id"], "body": {"runtimeId": runtime, "program": str(cli), "args": [], "env": {}, "cwd": str(root)}})
+            started = receive()
+            assert started["path"] == "/started" and started["body"] == {"runtimeId": runtime}
+            send({"type": "response", "id": started["id"], "body": {"ok": True}})
             deadline = time.monotonic() + 5
             while not (root / "child.pid").is_file():
                 assert wrapper.poll() is None, wrapper.stderr.read().decode()
@@ -127,13 +130,36 @@ def main():
                 time.sleep(0.05)
             owned = [wrapper.pid, int((root / "started.pid").read_text()), int((root / "child.pid").read_text())]
             time.sleep(0.2)
+            assert call("end", {"runtimeId": runtime}) == {"ok": True}
+            wrapper.wait(timeout=5)
+            for pid in owned:
+                status = Path("/proc", str(pid), "stat")
+                assert not status.exists() or status.read_text().rsplit(")", 1)[1].split()[0] == "Z", ("残留测试进程", pid)
+            assert process.poll() is None, "结束 Agent 不能关闭辅助通道"
+            call("retire", {"runtimeId": runtime})
+            for file in (root / "started.pid", root / "child.pid"):
+                file.unlink()
+            wrapper = subprocess.Popen([str(Path(ready["shell"][2]).parent / "agent"), "--agent", "codex"], cwd=root,
+                env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+            request = receive()
+            assert request["path"] == "/launch"
+            runtime = str(uuid.uuid4())
+            send({"type": "response", "id": request["id"], "body": {"runtimeId":runtime,"program":str(cli),"args":[],"env":{},"cwd":str(root)}})
+            started = receive()
+            assert started["path"] == "/started"
+            send({"type":"response","id":started["id"],"body":{"ok":True}})
+            deadline = time.monotonic() + 5
+            while not (root / "child.pid").is_file():
+                assert wrapper.poll() is None and time.monotonic() < deadline
+                time.sleep(0.05)
+            owned = [wrapper.pid,int((root / "started.pid").read_text()),int((root / "child.pid").read_text())]
             send({"type": "shutdown"})
             process.wait(timeout=10)
             assert process.returncode == 0, process.stderr.read().decode()
             wrapper.wait(timeout=5)
             for pid in owned:
-                status = Path("/proc", str(pid), "stat")
-                assert not status.exists() or status.read_text().rsplit(")", 1)[1].split()[0] == "Z", ("残留测试进程", pid)
+                status = Path("/proc",str(pid),"stat")
+                assert not status.exists() or status.read_text().rsplit(")",1)[1].split()[0] == "Z", ("关闭通道残留测试进程",pid)
             for file in (root / "started.pid", root / "child.pid", cli):
                 file.unlink()
             bin_directory.rmdir()

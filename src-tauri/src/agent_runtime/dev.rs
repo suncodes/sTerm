@@ -92,8 +92,8 @@ async fn run(app: &AppHandle, command: &Value) -> Result<Value, String> {
         "codex_mode" => {
             let session=state.hub.snapshot(command["runtimeId"].as_str().ok_or("runtime")?,false)?;
             let mode=command["mode"].as_str().filter(|m|["plan","default"].contains(m)).ok_or("mode")?;
-            let server=state.codex.lock().await;
-            let client=server.as_ref().ok_or("Codex backend")?.client.clone();drop(server);
+            let client=if state.hub.is_remote(&session.runtime_id) {state.linux.codex_client(session.tab_id,session.generation).await?}
+            else {state.codex.lock().await.as_ref().ok_or("Codex backend")?.client.clone()};
             client.call("thread/settings/update",json!({"threadId":session.session_id,"collaborationMode":{"mode":mode,"settings":{"model":session.model,"reasoning_effort":null,"developer_instructions":null}}})).await
         }
         "codex_features" => {

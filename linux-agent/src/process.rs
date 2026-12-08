@@ -68,6 +68,13 @@ impl Group {
             && unsafe { libc::getpgid(child as i32) } == self.pid as i32
     }
 
+    pub fn running(&self) -> bool {
+        identity(self.pid).ok().as_ref() == Some(&self.identity)
+            && fs::read_to_string(format!("/proc/{}/stat", self.pid)).is_ok_and(|status| {
+                status.rsplit_once(')').and_then(|(_, fields)| fields.split_whitespace().next()) != Some("Z")
+            })
+    }
+
     pub fn stop(&self) {
         if identity(self.pid).ok().as_ref() != Some(&self.identity)
             || unsafe { libc::getpgid(self.pid as i32) } != self.pid as i32
@@ -211,7 +218,9 @@ mod tests {
             pid: child.id(),
             identity: identity(child.id()).unwrap(),
         };
+        assert!(group.running());
         group.stop();
         assert!(!child.wait().unwrap().success());
+        assert!(!group.running());
     }
 }

@@ -282,7 +282,9 @@ impl Transport {
             if launch.parent != parent || launch.identity != group.identity || !group.owns(child) {
                 return Err("Linux Agent 进程归属未确认".into());
             }
-            return http::respond(stream, 200, json!({"ok":true}));
+            drop(launches);
+            let (status, body) = self.relay(route, json!({"runtimeId":runtime}), &request.token)?;
+            return http::respond(stream, status, body);
         }
         if route == "/launch" {
             let agent = text(&request.body, "agent")?;
@@ -407,7 +409,7 @@ impl Transport {
                     r#"{"modules":["./register.js"]}"#,
                 )
                 .map_err(|error| error.to_string())?;
-                let config = json!({"url":format!("{}/bridge/{runtime}",self.address),"tokenEnv":"STERM_CLAUDE_REMOTE","readOnly":true,"remoteHistory":true});
+                let config = json!({"url":format!("{}/bridge/{runtime}",self.address),"tokenEnv":"STERM_CLAUDE_REMOTE","remoteHistory":true});
                 fs::write(
                     plugin.join("hooks/register.js"),
                     format!(
@@ -540,6 +542,20 @@ impl Transport {
                     },
                 );
                 Ok(json!({"port":port}))
+            }
+            "end" => {
+                let runtime = valid_id(text(params, "runtimeId")?)?;
+                let launches = self.launches.lock().unwrap();
+                let launch = launches.get(runtime).ok_or("Linux Agent 启动记录已结束")?;
+                let group = Group::wrapper(launch.parent, &self.directory.join("agent"))?;
+                if launch.identity != group.identity { return Err("Linux Agent 启动身份已变化".into()); }
+                drop(launches);
+                group.stop();
+                for _ in 0..50 {
+                    if !group.running() { return Ok(json!({"ok":true})); }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err("Agent 结束结果尚未确认，请核对原生终端".into())
             }
             "retire" => {
                 let runtime = valid_id(text(params, "runtimeId")?)?;

@@ -40,7 +40,7 @@ class Handler(BaseHTTPRequestHandler):
   for i,m in enumerate(messages):
    if m.get("role")!="user":continue
    c=m.get("content",[]);t=c if isinstance(c,str) else " ".join(x.get("text","") for x in c if x.get("type")=="text")
-   found=re.findall("APPROVAL_[A-Z]+|QUESTION_[A-Z]+|SUBAGENT_[A-Z]+|BACKGROUND_[A-Z]+|CHILD_[A-Z]+|LONG_[A-Z]+|WEB_[A-Z]+|LOCAL_[A-Z]+|RETRY_[A-Z]+|FAIL_[A-Z]+",t)
+   found=re.findall("(?:APPROVAL|QUESTION|SUBAGENT|BACKGROUND|CHILD|LONG|WEB|LOCAL|RETRY|FAIL)_[A-Z_]+",t)
    if found:last=i;text=found[-1]
   tool_done=any(c.get("type")=="tool_result" for m in messages[last+1:] for c in (m.get("content",[]) if isinstance(m.get("content",[]),list) else []))
   tool=(text.startswith("APPROVAL_") or text.startswith("QUESTION_") or text.startswith("SUBAGENT_") or text.startswith("BACKGROUND_")) and not tool_done
@@ -93,7 +93,7 @@ class Handler(BaseHTTPRequestHandler):
     return
    if tool:
     if "BACKGROUND_" in last:
-     toolname="exec_command";args={"cmd":"Start-Sleep -Seconds 5; Write-Output STERM_BACKGROUND_DONE","yield_time_ms":1000,"max_output_tokens":200}
+     toolname="exec_command";args={"cmd":"Start-Sleep -Seconds 5; Write-Output STERM_BACKGROUND_DONE" if os.name=="nt" else "sleep 5; echo STERM_BACKGROUND_DONE","yield_time_ms":1000,"max_output_tokens":200}
     elif "SUBAGENT_" in last:
      toolname="spawn_agent";args={"message":"CHILD_CODEX"}
     elif "ASYNC_" in last:
@@ -101,7 +101,7 @@ class Handler(BaseHTTPRequestHandler):
     elif "QUESTION_" in last:
      toolname="request_user_input";args={"questions":[{"id":"target","header":"Target","question":"Choose deployment target?","options":[{"label":"A","description":"Alpha"},{"label":"B","description":"Beta"}]}]}
     else:
-     toolname="exec_command";args={"cmd":"Write-Output STERM_APPROVAL","sandbox_permissions":"require_escalated","justification":"Isolated shared approval verification"}
+     toolname="exec_command";args={"cmd":"Write-Output STERM_APPROVAL" if os.name=="nt" else "echo STERM_APPROVAL","sandbox_permissions":"require_escalated","justification":"Isolated shared approval verification"}
     item={"id":msgid,"type":"function_call","call_id":"call_"+uuid.uuid4().hex,"name":toolname,"arguments":json.dumps(args),"status":"completed"}
     if toolname=="spawn_agent":item["namespace"]="multi_agent_v1"
     emit("response.output_item.added",output_index=0,item={**item,"arguments":""})
