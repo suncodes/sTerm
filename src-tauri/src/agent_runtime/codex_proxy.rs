@@ -36,13 +36,22 @@ pub async fn start(runtime: &str, upstream: &str, upstream_token: &str, client: 
                         let Ok((remote,_)) = tokio_tungstenite::connect_async(request).await else { return };
                         let (mut local_writer,mut local_reader) = local.split();
                         let (mut remote_writer,mut remote_reader) = remote.split();
+                        let (reply,mut replies)=tokio::sync::mpsc::channel::<Value>(32);
+                        let peer=client.native_open(&runtime,reply);
+                        let mut health=tokio::time::interval(std::time::Duration::from_millis(250));
                         let mut pending = HashMap::new();
                         loop {
                             tokio::select! {
+                                _=health.tick()=>{if !client.native_live(&runtime,peer){break;}}
+                                reply=replies.recv()=>{
+                                    let Some(reply)=reply else {break};
+                                    if remote_writer.send(Message::Text(reply.to_string().into())).await.is_err(){break;}
+                                }
                                 message = local_reader.next() => {
                                     let Some(Ok(message)) = message else { break };
                                     if let Message::Text(text) = &message {
                                         if let Ok(value) = serde_json::from_str::<Value>(text) {
+                                            if value.get("method").is_none() && value.get("id").is_some() {client.native_answered(&runtime,peer,&value);}
                                             if changes_session(&value) && value.get("id").is_some() {
                                                 let target = value["params"]["threadId"].as_str().unwrap_or_default();
                                                 if value["method"]=="thread/resume" && client.owned_elsewhere(&runtime,target) {
@@ -52,9 +61,9 @@ pub async fn start(runtime: &str, upstream: &str, upstream_token: &str, client: 
                                                     if local_writer.send(Message::Text(error.to_string().into())).await.is_err() { break; }
                                                     continue;
                                                 }
-                                                if value["method"]!="thread/resume" || !client.is_current(&runtime,target) || client.needs_sync(&runtime) {
+                                                if value["method"]!="thread/resume" || !client.is_current(&runtime,target) || client.needs_sync(&runtime) || !client.native_current(&runtime,peer,target) {
                                                     client.pause(&runtime).await;
-                                                    pending.insert(value["id"].to_string(),value["method"]!="thread/resume");
+                                                    pending.insert(value["id"].to_string(),value["method"]=="thread/start");
                                                 }
                                             }
                                         }
@@ -65,22 +74,24 @@ pub async fn start(runtime: &str, upstream: &str, upstream_token: &str, client: 
                                     let Some(Ok(message)) = message else { break };
                                     if let Message::Text(text) = &message {
                                         if let Ok(value) = serde_json::from_str::<Value>(text) {
-                                            if let Some(persist) = value.get("method").is_none().then(||pending.remove(&value["id"].to_string())).flatten() {
+                                            if let Some(fresh) = value.get("method").is_none().then(||pending.remove(&value["id"].to_string())).flatten() {
                                                 let response = &value["result"];
                                                 let result = if value.get("error").is_none() && response["thread"]["parentThreadId"].as_str().is_none() {
-                                                    client.switch(&runtime,response,persist).await
+                                                    client.switch(&runtime,response,fresh,peer).await
                                                 } else { Err(if value.get("error").is_some(){"原生尚未确认可操作的会话"}else{"终端当前查看子 Agent，请返回主会话"}.into()) };
                                                 if let Err(error) = result {
-                                                    client.binding_error(&runtime,error);
+                                                    if client.native_live(&runtime,peer) {client.binding_error(&runtime,error);}
                                                 }
                                             }
+                                            if value.get("method").is_some() {client.native_notification(&runtime,peer,value);}
                                         }
                                     }
                                     if local_writer.send(message).await.is_err() { break; }
                                 }
                             }
                         }
-                        if !pending.is_empty() { client.binding_error(&runtime,"原生连接已断开，切换结果尚未确认".into()); }
+                        if !pending.is_empty() && client.native_live(&runtime,peer) { client.binding_error(&runtime,"原生连接已断开，切换结果尚未确认".into()); }
+                        client.native_closed(&runtime,peer);
                     });
                 }
             }

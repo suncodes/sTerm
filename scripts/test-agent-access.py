@@ -66,6 +66,7 @@ def launch(tab,pid,command="codex",attached=False):
  send(tab,command);child=wait(lambda:next(iter(children(pid)),None))
  args=argv(child["CommandLine"]);assert ("--remote" in args)==attached,args
  if attached:
+  ready(tab)
   wait(lambda:snapshot(tab));wait(lambda:snapshot(tab)["sessionId"])
  else:
   assert session(tab) is None

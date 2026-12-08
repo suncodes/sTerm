@@ -46,6 +46,7 @@ def verify_sessions(browser,drive,root,prompt,native,settled,rows):
   browser.until('!document.querySelector("#agent-draft").disabled')
   seed="SESSION_"+agent.upper()+"_SOURCE"
   native(tab,"/rename "+seed);time.sleep(.8)
+  if agent=="codex":wait(lambda:snapshot(runtime)["title"]==seed)
   prompt(seed);browser.until('document.querySelector("#agent-draft").value===""');settled(runtime)
   wait(lambda:seed in screen(tab))
   browser.evaluate('document.querySelector("#agent-draft").value="old session draft";document.querySelector("#agent-draft").dispatchEvent(new Event("input"));true')
@@ -67,6 +68,7 @@ def verify_sessions(browser,drive,root,prompt,native,settled,rows):
    drive({"action":"write","tab":tab,"data":"\r"})
   else:native(tab,"/resume "+original)
   wait(lambda:snapshot(runtime)["sessionId"]==original and snapshot(runtime)["state"]=="idle",40)
+  if agent=="codex":wait(lambda:snapshot(runtime)["title"]==seed)
   browser.until('document.querySelector("#agent-messages").textContent.includes('+json.dumps(seed)+')')
   browser.until('document.querySelector("#agent-draft").value==="old session draft"')
   assert not any(item.get("text")==marker for item in snapshot(runtime)["items"])
@@ -79,6 +81,13 @@ def verify_sessions(browser,drive,root,prompt,native,settled,rows):
   print("PASS "+agent+" native /resume restores history before web input and keeps the other terminal isolated",flush=True)
 
   if agent=="codex":
+   source=snapshot(runtime)["sessionId"]
+   native(tab,"/fork")
+   wait(lambda:snapshot(runtime)["sessionId"]!=source and snapshot(runtime)["state"]=="idle",30)
+   assert snapshot(runtime)["title"]!="sTerm Agent"
+   prompt("WEB_FORK_CODEX");browser.until('document.querySelector("#agent-draft").value===""');settled(runtime)
+   wait(lambda:"WEB_FORK_CODEX" in screen(tab))
+   print("PASS Codex native fork keeps its own title and shared input without forced naming",flush=True)
    tab=904
    drive({"action":"shell","tab":tab,"cwd":str(root/"workspace")})
    time.sleep(1.8);native(tab,"codex resume")

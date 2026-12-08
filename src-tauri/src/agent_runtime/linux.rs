@@ -190,17 +190,10 @@ async fn launch(connection: &Arc<Connection>, body: &Value) -> Result<Value, Str
                 *current = Some(RemoteCodex { client, endpoint, token:bearer });
             }
             let server = current.as_ref().unwrap();
-            let mut arguments = vec!["resume".into()];
-            if options.resume_picker { server.client.watch_runtime(&runtime); }
-            else {
-                let mut request = options.settings.clone(); request["cwd"] = json!(cwd);
-                let response = if let Some(resume) = &options.resume {
-                    request["threadId"] = json!(resume); request["excludeTurns"] = json!(true); server.client.call("thread/resume", request).await?
-                } else { server.client.call("thread/start", request).await? };
-                let thread = response["thread"]["id"].as_str().ok_or("Codex 未返回 threadId")?;
-                if options.resume.is_none() { server.client.call("thread/name/set", json!({"threadId":thread,"name":"sTerm Agent"})).await?; }
-                server.client.bind(&runtime, thread, &response).await?; arguments.push(thread.into());
-            }
+            let mut arguments = Vec::new();
+            if let Some(resume) = &options.resume { arguments.extend(["resume".into(), resume.clone()]); }
+            else if options.resume_picker { arguments.push("resume".into()); }
+            server.client.watch_runtime(&runtime);
             let proxy = super::codex_proxy::start(&runtime, &server.endpoint, &server.token, server.client.clone(), state.hub.clone()).await?;
             let endpoint = connection.reverse(&proxy,&runtime).await?;
             arguments.extend(["--remote".into(), endpoint, "--remote-auth-token-env".into(), "STERM_CODEX_REMOTE".into(), "-C".into(), cwd.into()]);

@@ -67,10 +67,12 @@ SSH 当前使用服务器原生 Shell，不再投放 Agent 辅助进程、请求
 
 - Claude 普通交互、常用参数及原生 --resume 通过本次 --plugin-dir 加载桥接。
 - Codex 普通启动、单个初始 prompt、resume 会话 ID、-m / --model、-s / --sandbox、-a / --ask-for-approval、-C / --cd、--no-alt-screen 可接入。
+- Codex 新会话由原生 TUI 创建，sTerm 不再为了持久化空会话写入固定名称。首轮正文、审批与问答经当前 TUI 的认证代理同步，首次原生持久化后再接入独立历史订阅；网页与终端仍操作同一个 thread。原生自动标题与用户 `/rename` 正常同步，未命名时网页暂显示 `codex · 目录名`，该显示不写回 Codex。
+- 先前已被命名为 `sTerm Agent` 的历史会话保持原值；原始标题无法从该固定值可靠还原，可在原生终端用 `/rename` 手动调整，本次不批量改写历史数据。
 - 接入后的 Codex TUI 显式携带 -C 与本次解析后的绝对工作目录，原生 /resume 默认按该目录筛选。用户指定的相对目录先按当前 Shell 目录解析；历史列表与选择器由原生 CLI 提供，保留主动查看全部历史的入口。
 - 已接入的 Codex 在 TUI 内使用 /new、/resume 或普通 /fork 时，网页跟随该终端成功附加的原生会话；列表查询和历史预览不会切换网页。每个终端通过独立认证的本机代理连接共用 app-server，不能按目录或其他会话的活动推测归属。已由另一终端托管的会话会提示切换到已有终端。
 - Claude 的 /clear、/resume、/branch 通过 classic.SessionStart 和当前原生 session ID 同步；不等待下一次模型回合。切换时旧输入、审批、流式片段和迟到工具结果失效。
-- 启动命令中的 Codex 交互式历史选择器、--last、配置覆盖、profile、--remote 等其他参数暂用原生 CLI，不自动共享到 Agent 页面。
+- Codex `resume` 选择器、`--last`、`--all` 等已支持的恢复参数继续由原生 TUI 处理，确认实际会话身份后绑定网页。配置覆盖、profile、自定义 `--remote` 等未接入参数仍使用原生 CLI。
 - 版本不兼容或接入失败时提示原因，继续原生 CLI；帮助、版本、非交互命令保留原有行为。某些未支持参数会提示「未接入网页 Agent 模式」。
 - 首次信任、登录、权限确认等原生对话框仍在电脑终端处理；不用网页假装已经接入。
 

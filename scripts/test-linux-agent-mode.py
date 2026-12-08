@@ -329,6 +329,9 @@ def main():
                 wait_until(codex_ready)
             else:
                 wait_until(lambda: "haiku" in terminal_text(tab).lower())
+            if agent == "codex":
+                assert snapshot(runtime)["title"] != "sTerm Agent"
+                assert not list((root / "codex/sessions").rglob("*.jsonl")), "空会话不应为接入而触发持久化"
             mock_action("/hold/reset")
             card_offset = len(cards)
             native(tab, "LONG_" + kind + "_" + agent.upper())
@@ -368,10 +371,21 @@ def main():
                 time.sleep(0.3)
                 native(tab, "\r")
                 time.sleep(0.5)
+                wait_until(lambda: snapshot(runtime)["title"] == name)
             native(tab, "/new" if agent == "codex" else "/clear")
             time.sleep(0.3)
             native(tab, "\r")
             wait_until(lambda: snapshot(runtime)["sessionId"] != original and snapshot(runtime)["state"] == "idle")
+            if agent == "codex":
+                assert snapshot(runtime)["title"] != "sTerm Agent"
+                drive({"action":"share","runtimeId":runtime,"shared":True,"control":True})
+                select(runtime)
+                prompt("APPROVAL_FIRST_WSL_CODEX")
+                chrome.until("Boolean(document.querySelector('[data-interaction-decision]'))")
+                chrome.evaluate("Array.from(document.querySelectorAll('[data-interaction-decision]')).find(b=>b.textContent.includes('批准一次')).click()")
+                settled(runtime)
+                drive({"action":"share","runtimeId":runtime,"shared":True,"control":False})
+                print("PASS WSL Codex /new 后首轮网页审批，不通过固定名称持久化。",flush=True)
             marker = "LINUX_NEW_" + str(tab)
             native(tab, marker)
             time.sleep(0.3)

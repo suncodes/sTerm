@@ -57,10 +57,10 @@ fn failure(error:impl ToString)->(StatusCode,Json<Value>){(StatusCode::CONFLICT,
 fn authorized(app:&AppHandle,id:&str,headers:&HeaderMap,peer:SocketAddr)->Result<Binding,(StatusCode,Json<Value>)>{authorize(app,id,headers,peer).map_err(|status|(status,Json(json!({"message":"Shell 接入凭据已失效"}))))}
 
 #[derive(Default,Debug)]
-pub(super) struct Options { pub resume:Option<String>,pub resume_picker:bool,pub cwd:String,pub settings:Value,pub tui:Vec<String> }
+pub(super) struct Options { pub resume:Option<String>,pub resume_picker:bool,pub cwd:String,pub tui:Vec<String> }
 pub(super) fn codex_options(args:&[String],cwd:&str)->Option<Options>{
     if args.first().is_some_and(|s|["exec","review","login","logout","mcp","mcp-server","app-server","app","completion","debug","apply","fork","cloud","features","help"].contains(&s.as_str())){return None}
-    let mut result=Options{cwd:cwd.into(),settings:json!({}),..Default::default()};
+    let mut result=Options{cwd:cwd.into(),..Default::default()};
     let mut index=0;
     if args.first().is_some_and(|s|s=="resume"){
         index=1;
@@ -76,9 +76,7 @@ pub(super) fn codex_options(args:&[String],cwd:&str)->Option<Options>{
             "-m"|"--model"|"-s"|"--sandbox"|"-a"|"--ask-for-approval"|"-C"|"--cd"=>{
                 let next=args.get(index+1)?.clone();
                 match value.as_str(){
-                    "-m"|"--model"=>{result.settings["model"]=json!(next);result.tui.extend([value.clone(),next]);}
-                    "-s"|"--sandbox"=>{result.settings["sandbox"]=json!(next);result.tui.extend([value.clone(),next]);}
-                    "-a"|"--ask-for-approval"=>{result.settings["approvalPolicy"]=json!(next);result.tui.extend([value.clone(),next]);}
+                    "-m"|"--model"|"-s"|"--sandbox"|"-a"|"--ask-for-approval"=>{result.tui.extend([value.clone(),next]);}
                     _=>{result.cwd=next;}
                 }
                 index+=2;
@@ -115,7 +113,7 @@ async fn launch(AxumState(app):AxumState<AppHandle>,Path(id):Path<String>,Connec
     let remote = app.state::<crate::remote::RemoteState>().current().is_some();
     let feishu = app.state::<crate::feishu::State>().streams_progress();
     if !enabled(&app) || !(remote || feishu) { return Ok(Json(json!({"passthrough":true,"program":program}))) }
-    let options=if request.agent=="codex"{codex_options(&request.args,&request.cwd)}else if interactive_claude(&request.args){Some(Options{cwd:request.cwd.clone(),tui:request.args.clone(),settings:json!({}),..Default::default()})}else{None};
+    let options=if request.agent=="codex"{codex_options(&request.args,&request.cwd)}else if interactive_claude(&request.args){Some(Options{cwd:request.cwd.clone(),tui:request.args.clone(),..Default::default()})}else{None};
     let Some(mut options)=options else{return Ok(Json(json!({"passthrough":true,"program":program,"message":"当前命令或参数使用原生 CLI，未启用 Agent 结构化接入。"})))};
     let state=app.state::<State>();
     if state.hub.list(false)["sessions"].as_array().is_some_and(|rows|rows.iter().any(|row|row["tabId"]==binding.tab&&row["generation"]==binding.generation&&row["state"]!="exited")){return Err(failure("此终端已有 Agent 会话"))}
@@ -125,7 +123,7 @@ async fn launch(AxumState(app):AxumState<AppHandle>,Path(id):Path<String>,Connec
     options.cwd=std::path::absolute(&options.cwd).map_err(failure)?.to_string_lossy().into_owned();
     state.hub.retire(binding.tab,binding.generation);
     if !PathBuf::from(&options.cwd).is_dir(){return Err(failure("工作目录不存在"))}
-    let launch=match launcher::prepare_arguments(&app,&state,binding.tab,binding.generation,&request.agent,&options.cwd,options.resume,options.resume_picker,options.settings,options.tui).await{
+    let launch=match launcher::prepare_arguments(&app,&state,binding.tab,binding.generation,&request.agent,&options.cwd,options.resume,options.resume_picker,options.tui).await{
         Ok(launch)=>launch,
         Err(message)=>return Ok(Json(json!({"passthrough":true,"program":program,"message":format!("Agent 接入未启用，继续使用原生 CLI：{message}")}))),
     };
@@ -200,7 +198,7 @@ mod tests{
     #[test]fn codex_flags_are_forwarded_without_losing_native_settings(){
         let args=vec!["-m".into(),"custom-model".into(),"-C".into(),"D:/work project".into(),"-s".into(),"workspace-write".into()];
         let options=codex_options(&args,"D:/old").unwrap();
-        assert_eq!(options.cwd,"D:/work project");assert_eq!(options.settings["model"],"custom-model");assert_eq!(options.settings["sandbox"],"workspace-write");
+        assert_eq!(options.cwd,"D:/work project");assert_eq!(options.tui,["-m","custom-model","-s","workspace-write"]);
         assert!(codex_options(&["exec".into(),"task".into()],"D:/work").is_none());
         assert!(codex_options(&["resume".into(),"--last".into()],"D:/work").unwrap().resume_picker);
         let picker=codex_options(&["resume".into()],"D:/work").unwrap();

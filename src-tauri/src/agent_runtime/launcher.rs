@@ -78,7 +78,7 @@ async fn server(app: &AppHandle, state: &State, cwd: &str) -> Result<(String, St
     Ok((server.endpoint.clone(), server.token_env.clone(), server.token.clone(), server.client.clone()))
 }
 
-pub async fn prepare_arguments(app: &AppHandle, state: &State, tab: u32, generation: u32, agent: &str, cwd: &str, resume: Option<String>, resume_picker: bool, settings: serde_json::Value, native_args: Vec<String>) -> Result<Launch, String> {
+pub async fn prepare_arguments(app: &AppHandle, state: &State, tab: u32, generation: u32, agent: &str, cwd: &str, resume: Option<String>, resume_picker: bool, native_args: Vec<String>) -> Result<Launch, String> {
     if resume.as_ref().is_some_and(|id| id.len() > 100 || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')) { return Err("无效的历史会话 ID".into()); }
     let program = executable(agent)?;
     let binary = program.clone();
@@ -107,25 +107,11 @@ pub async fn prepare_arguments(app: &AppHandle, state: &State, tab: u32, generat
             args.extend(native_args);
             Ok(Launch { runtime_id: runtime.clone(), program: program.to_string_lossy().into_owned(), args, env: vec![(env_name, token)] })
         } else {
-            let is_new = resume.is_none();
             let (endpoint, env_name, bearer, client) = server(app, state, cwd).await?;
-            let mut args = vec!["resume".into()];
-            if resume_picker {
-                client.watch_runtime(&runtime);
-            } else {
-                let mut request=settings;
-                request["cwd"]=json!(cwd);
-                let response = if let Some(resume) = resume {
-                    request["threadId"] = json!(resume); request["excludeTurns"]=json!(true); client.call("thread/resume", request).await?
-                } else {
-                    client.call("thread/start", request).await?
-                };
-                let thread = response["thread"]["id"].as_str().ok_or("Codex 没有返回 threadId")?;
-                // 新 thread 在持久化前不能由原生 TUI resume。设置名称使其落盘，避免空会话 bootstrap 失败。
-                if is_new { client.call("thread/name/set", json!({"threadId":thread,"name":"sTerm Agent"})).await?; }
-                client.bind(&runtime, thread, &response).await?;
-                args.push(thread.into());
-            }
+            let mut args = Vec::new();
+            if let Some(resume) = resume { args.extend(["resume".into(), resume]); }
+            else if resume_picker { args.push("resume".into()); }
+            client.watch_runtime(&runtime);
             let endpoint = super::codex_proxy::start(&runtime,&endpoint,&bearer,client,state.hub.clone()).await?;
             let env_name = format!("{env_name}_{}",uuid::Uuid::new_v4().simple());
             args.extend(["--remote".into(), endpoint, "--remote-auth-token-env".into(), env_name.clone(), "-C".into(), cwd.into()]);

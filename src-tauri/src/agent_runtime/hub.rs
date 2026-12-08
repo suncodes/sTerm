@@ -161,10 +161,10 @@ impl Hub {
         })
     }
 
-    pub(super) fn set_codex_history(&self, id: &str, client: Weak<Client>) {
+    pub(super) fn set_codex_history(&self, id: &str, client: Option<Weak<Client>>) {
         if let Some(record) = self.inner.lock().unwrap().records.get_mut(id) {
-            record.history = Some(Source::Codex(client));
-            record.session.history_available = true;
+            record.history = client.map(Source::Codex);
+            record.session.history_available = record.history.is_some();
             record.session.seq += 1;
             record.changes.clear();
         }

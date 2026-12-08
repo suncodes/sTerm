@@ -49,12 +49,12 @@ try:
  for row in rows:drive({"action":"share","runtimeId":row["runtimeId"],"shared":True,"control":True})
  drive({"action":"remote_stop"})
  endpoint=drive({"action":"remote"})["origins"][0]
+ from test_agent_sessions import prepare_codex, terminal_screen
+ for tab in (901,903):prepare_codex(drive,ROOT,tab)
  for row in rows:
   deadline=time.monotonic()+25
   while not snapshot(row["runtimeId"])["sessionId"] and time.monotonic()<deadline:time.sleep(.2)
-  assert snapshot(row["runtimeId"])["sessionId"],"CLI 尚未通过首次启动/信任流程"
- from test_agent_sessions import prepare_codex
- for tab in (901,903):prepare_codex(drive,ROOT,tab)
+  assert snapshot(row["runtimeId"])["sessionId"],"CLI 尚未通过首次启动/信任流程: "+terminal_screen(ROOT,row["tabId"])
  native(900,"LOCAL_ONE")
  settled(claude["runtimeId"])
  pair=drive({"action":"pair","origin":endpoint})["url"].replace("/#pair=","/agent.html#pair=")
@@ -152,6 +152,46 @@ try:
   print("PASS native Claude background completion and output; Codex process exit code and duration",flush=True)
   sys.exit(0)
  if "--focus-interactions" not in sys.argv:
+  # 另一 Codex 保持空会话，验证首轮不靠命名落盘也能从网页审批与停止。
+  fresh=next(r for r in rows if r["tabId"]==903)
+  assert snapshot(fresh["runtimeId"])["title"]!="sTerm Agent"
+  assert not snapshot(fresh["runtimeId"])["historyAvailable"]
+  empty_id=snapshot(fresh["runtimeId"])["sessionId"]
+  drive({"action":"disconnect_codex"});time.sleep(1.2)
+  assert snapshot(fresh["runtimeId"])["sessionId"]==empty_id and snapshot(fresh["runtimeId"])["state"]=="idle"
+  browser.evaluate("document.querySelector('[data-runtime="+json.dumps(fresh["runtimeId"])+"]').click();true")
+  prompt("APPROVAL_FIRST_CODEX")
+  browser.until('Boolean(document.querySelector("[data-interaction-decision]"))')
+  browser.evaluate('Array.from(document.querySelectorAll("[data-interaction-decision]")).find(b=>b.textContent==="批准一次").click();true')
+  browser.until('!document.querySelector(".interaction-prompt")');settled(fresh["runtimeId"])
+  assert snapshot(fresh["runtimeId"])["title"]!="sTerm Agent"
+  deadline=time.monotonic()+12
+  while snapshot(fresh["runtimeId"])["title"]!="APPROVAL_FIRST_CODEX" and time.monotonic()<deadline:time.sleep(.15)
+  assert snapshot(fresh["runtimeId"])["title"]=="APPROVAL_FIRST_CODEX"
+  original=snapshot(fresh["runtimeId"])["sessionId"]
+  native(903,"/new")
+  deadline=time.monotonic()+15
+  while snapshot(fresh["runtimeId"])["sessionId"]==original and time.monotonic()<deadline:time.sleep(.1)
+  assert snapshot(fresh["runtimeId"])["sessionId"]!=original
+  drive({"action":"codex_mode","runtimeId":fresh["runtimeId"],"mode":"plan"})
+  prompt("QUESTION_FIRST_CODEX")
+  browser.until('Boolean(document.querySelector("#interaction-form"))')
+  browser.evaluate('document.querySelectorAll("input[name=q0]")[1].click();document.querySelector("#interaction-form").requestSubmit();true')
+  browser.until('!document.querySelector(".interaction-prompt")');settled(fresh["runtimeId"])
+  drive({"action":"codex_mode","runtimeId":fresh["runtimeId"],"mode":"default"})
+  original=snapshot(fresh["runtimeId"])["sessionId"];native(903,"/new")
+  deadline=time.monotonic()+15
+  while snapshot(fresh["runtimeId"])["sessionId"]==original and time.monotonic()<deadline:time.sleep(.1)
+  assert snapshot(fresh["runtimeId"])["sessionId"]!=original
+  urllib.request.urlopen(json.loads((ROOT/"mock-endpoint.json").read_text())["endpoint"]+"/hold/reset").read()
+  prompt("LONG_FIRST_CODEX")
+  browser.until('document.querySelector("#agent-messages").textContent.includes("STERM_CODEX_A")')
+  browser.until('!document.querySelector("#agent-stop").disabled')
+  browser.evaluate('document.querySelector("#agent-stop").click();true');settled(fresh["runtimeId"])
+  urllib.request.urlopen(json.loads((ROOT/"mock-endpoint.json").read_text())["endpoint"]+"/hold/release").read()
+  assert snapshot(fresh["runtimeId"])["title"]!="sTerm Agent"
+  browser.evaluate("document.querySelector('[data-runtime="+json.dumps(claude["runtimeId"])+"]').click();true")
+  print("PASS unnamed Codex empty startup/reconnect, automatic title, first web approval/question and first-turn stop after /new",flush=True)
   prompt("WEB_ONE")
   browser.until('document.querySelector("#agent-draft").value===""')
   row=settled(claude["runtimeId"])

@@ -2,11 +2,21 @@
 use super::{hub::SharedHub, protocol::*, codex_mapping as mapping};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use std::{collections::{HashMap, HashSet}, sync::{atomic::{AtomicU64, Ordering}, Arc, Mutex}};
+use std::{collections::{HashMap, HashSet}, sync::{atomic::{AtomicBool, AtomicU64, Ordering}, Arc, Mutex}, time::{Duration, Instant}};
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::HeaderValue, Message};
 
-struct PendingApproval { native_id: Value, params: Value, interaction: Interaction, waiter: Option<oneshot::Sender<()>>, sent: bool }
+struct PendingApproval { native_id: Value, params: Value, interaction: Interaction, waiter: Option<oneshot::Sender<()>>, sent: bool, reply: mpsc::Sender<Value>, peer: Option<u64> }
+
+struct NativeSession {
+    peer: u64,
+    reply: Option<mpsc::Sender<Value>>,
+    thread: String,
+    subscribed: bool,
+    pending_sync: bool,
+    syncing: bool,
+    retry_at: Instant,
+}
 
 pub struct Client {
     tx: mpsc::Sender<Value>,
@@ -17,6 +27,9 @@ pub struct Client {
     seen_async: Mutex<HashSet<String>>,
     gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     hub: SharedHub,
+    connected: AtomicBool,
+    native: Mutex<HashMap<String, NativeSession>>,
+    next_peer: AtomicU64,
 }
 
 pub fn item(value: &Value, turn: &str) -> Option<Item> {
@@ -60,7 +73,8 @@ impl Client {
         let (socket, _) = tokio_tungstenite::connect_async(request).await.map_err(|e| e.to_string())?;
         let (mut writer, mut reader) = socket.split();
         let (tx, mut rx) = mpsc::channel::<Value>(128);
-        let client = Arc::new(Self { tx, waiters: Default::default(), next: AtomicU64::new(1), bindings: Default::default(), approvals: Default::default(), seen_async: Default::default(), gates: Default::default(), hub });
+        let client = Arc::new(Self { tx, waiters: Default::default(), next: AtomicU64::new(1), bindings: Default::default(), approvals: Default::default(), seen_async: Default::default(), gates: Default::default(), hub,
+            connected:AtomicBool::new(false),native:Default::default(),next_peer:AtomicU64::new(1) });
         let weak = Arc::downgrade(&client);
         let endpoint = endpoint.to_string(); let token = token.to_string();
         tokio::spawn(async move {
@@ -95,10 +109,13 @@ impl Client {
                 }
             }
             let Some(client) = weak.upgrade() else { break };
-            for (runtime, _) in client.bindings.lock().unwrap().values() { client.hub.disconnect(runtime); }
+            client.connected.store(false,Ordering::Release);
+            for (runtime, root) in client.bindings.lock().unwrap().values() {
+                if !client.native.lock().unwrap().get(runtime).is_some_and(|session|session.thread==*root&&session.reply.is_some()) {client.hub.disconnect(runtime);}
+            }
             client.seen_async.lock().unwrap().clear();
             client.waiters.lock().unwrap().clear();
-            client.approvals.lock().unwrap().clear();
+            client.approvals.lock().unwrap().retain(|_,request|request.peer.is_some());
             while rx.try_recv().is_ok() {}
             drop(client);
             let mut delay = 250;
@@ -113,13 +130,18 @@ impl Client {
                     if let Some(client) = weak.upgrade() {
                         tokio::spawn(async move {
                             if client.initialize().await.is_err() { return; }
+                            for native in client.native.lock().unwrap().values_mut() {
+                                native.pending_sync |= native.subscribed;
+                                native.subscribed=false;native.syncing=false;native.retry_at=Instant::now();
+                            }
                             let bindings = client.bindings.lock().unwrap().clone();
                             for (thread, (runtime, root)) in bindings {
+                                if thread==root {continue;}
                                 let gate = client.gate(&runtime); let _guard = gate.lock().await;
                                 if !client.hub.is_alive(&runtime) { continue; }
                                 if !client.is_current(&runtime,&root) { continue; }
                                 match client.call("thread/resume", json!({"threadId":thread,"excludeTurns":true})).await {
-                                    Ok(response) => { if thread==root { let _ = client.hydrate(&runtime, &thread, &response).await; } else { client.refresh_child(&runtime,&root,&thread).await; } }
+                                    Ok(_) => { client.refresh_child(&runtime,&root,&thread).await; }
                                     Err(message) => { let _ = client.hub.apply(&runtime, &root, vec![Event::Error { message }]); }
                                 }
                             }
@@ -140,10 +162,13 @@ impl Client {
 
     async fn initialize(&self) -> Result<(), String> {
         self.call("initialize", json!({"clientInfo":{"name":"sterm","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}})).await?;
-        self.tx.send(json!({"method":"initialized"})).await.map_err(|e| e.to_string())
+        self.tx.send(json!({"method":"initialized"})).await.map_err(|e| e.to_string())?;
+        self.connected.store(true,Ordering::Release);
+        Ok(())
     }
 
     pub async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+        if method!="initialize" && !self.connected.load(Ordering::Acquire) {return Err("Codex 后端已断开，操作未发送".into());}
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.waiters.lock().unwrap().insert(id, tx);
@@ -155,6 +180,7 @@ impl Client {
         match result { Ok(Ok(result)) => result, _ => Err("Codex 操作结果尚未确认，请核对会话后再操作".into()) }
     }
 
+    #[cfg(test)]
     pub async fn bind(self: &Arc<Self>, runtime: &str, thread: &str, response: &Value) -> Result<(), String> {
         let gate = self.gate(runtime); let _guard = gate.lock().await;
         {
@@ -164,22 +190,24 @@ impl Client {
             }
             bindings.insert(thread.into(), (runtime.into(), thread.into()));
         }
-        if let Err(error) = self.hydrate(runtime, thread, response).await {
+        if let Err(error) = self.configure(runtime, thread, response).await {
             self.forget(thread);
             self.gates.lock().unwrap().remove(runtime);
             return Err(error);
         }
+        self.refresh(runtime,thread).await;
         self.watch_runtime(runtime);
+        self.hub.set_codex_history(runtime,Some(Arc::downgrade(self)));
         Ok(())
     }
 
     pub fn watch_runtime(self: &Arc<Self>, runtime: &str) {
-        self.hub.set_codex_history(runtime, Arc::downgrade(self));
         let client = self.clone(); let runtime = runtime.to_string();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(150));
             while client.hub.is_alive(&runtime) {
                 interval.tick().await;
+                client.sync_native_history(&runtime);
                 for command in client.hub.commands(&runtime) {
                     let adapter = client.clone(); let runtime = runtime.clone();
                     let is_approval = matches!(command.action, Action::RespondApproval { .. } | Action::RespondInteraction { .. });
@@ -208,6 +236,7 @@ impl Client {
                 client.forget(&thread);
             }
             client.gates.lock().unwrap().remove(&runtime);
+            client.native.lock().unwrap().remove(&runtime);
         });
     }
 
@@ -246,9 +275,74 @@ impl Client {
         }
     }
 
-    pub async fn switch(&self, runtime: &str, response: &Value, persist: bool) -> Result<(),String> {
+    pub(super) fn native_open(&self, runtime: &str, reply: mpsc::Sender<Value>) -> u64 {
+        let peer=self.next_peer.fetch_add(1,Ordering::Relaxed);
+        let previous=self.native.lock().unwrap().insert(runtime.into(),NativeSession {peer,reply:Some(reply),thread:String::new(),subscribed:false,pending_sync:false,syncing:false,retry_at:Instant::now()});
+        if let Some(previous)=previous {self.approvals.lock().unwrap().retain(|_,request|request.peer!=Some(previous.peer));}
+        peer
+    }
+
+    pub(super) fn native_live(&self, runtime: &str, peer: u64) -> bool {
+        self.hub.is_alive(runtime) && self.native.lock().unwrap().get(runtime).is_some_and(|session|session.peer==peer&&session.reply.is_some())
+    }
+
+    pub(super) fn native_current(&self,runtime:&str,peer:u64,thread:&str)->bool {
+        self.native.lock().unwrap().get(runtime).is_some_and(|session|session.peer==peer&&session.thread==thread&&session.reply.is_some())
+    }
+
+    pub(super) fn native_closed(&self, runtime: &str, peer: u64) {
+        let closed={
+            let mut native=self.native.lock().unwrap();
+            if let Some(session)=native.get_mut(runtime).filter(|session|session.peer==peer) {session.reply=None;session.syncing=false;true} else {false}
+        };
+        if closed {
+            self.approvals.lock().unwrap().retain(|_,request|request.peer!=Some(peer));
+            self.hub.disconnect(runtime);
+        }
+    }
+
+    pub(super) fn native_answered(&self, runtime: &str, peer: u64, response: &Value) {
+        if !self.native_live(runtime,peer) {return;}
+        for request in self.approvals.lock().unwrap().values_mut() {
+            if request.peer==Some(peer) && request.native_id==response["id"] {request.sent=true;}
+        }
+    }
+
+    pub(super) fn native_notification(self:&Arc<Self>,runtime:&str,peer:u64,value:Value) {
+        self.notification_from(value,Some((runtime,peer)));
+    }
+
+    fn sync_native_history(self:&Arc<Self>,runtime:&str) {
+        if !self.connected.load(Ordering::Acquire) {return;}
+        let pending={
+            let mut native=self.native.lock().unwrap();
+            let Some(session)=native.get_mut(runtime) else {return};
+            if session.reply.is_none() || session.thread.is_empty() || !session.pending_sync || session.syncing || Instant::now()<session.retry_at {return;}
+            session.syncing=true;
+            (session.peer,session.thread.clone())
+        };
+        let client=self.clone();let runtime=runtime.to_string();
+        tokio::spawn(async move {
+            let (peer,thread)=pending;
+            let result=client.call("thread/resume",json!({"threadId":thread,"excludeTurns":true})).await;
+            let current={
+                let mut native=client.native.lock().unwrap();
+                let Some(session)=native.get_mut(&runtime).filter(|session|session.peer==peer&&session.thread==thread&&session.reply.is_some()) else {return};
+                session.syncing=false;session.retry_at=Instant::now()+Duration::from_secs(1);
+                if result.is_ok() {session.subscribed=true;session.pending_sync=false;}
+                result.is_ok()
+            };
+            if current && client.is_current(&runtime,&thread) {
+                client.hub.set_codex_history(&runtime,Some(Arc::downgrade(&client)));
+                client.refresh(&runtime,&thread).await;
+            }
+        });
+    }
+
+    pub async fn switch(&self, runtime: &str, response: &Value, fresh: bool, peer: u64) -> Result<(),String> {
         let thread = response["thread"]["id"].as_str().ok_or("Codex 没有返回当前会话标识")?;
         let gate = self.gate(runtime); let _guard = gate.lock().await;
+        if !self.native_live(runtime,peer) {return Err("原生终端连接已替换".into());}
         if !self.hub.is_alive(runtime) { return Err("终端已结束".into()); }
         let previous:Vec<_> = {
             let mut bindings=self.bindings.lock().unwrap();
@@ -264,13 +358,15 @@ impl Client {
         }
         self.hub.apply(runtime,thread,vec![Event::Ready{session_id:thread.into(),model:String::new(),models:vec![],capabilities:Capabilities::default()}])?;
         self.hub.suspend(runtime)?;
+        self.hub.set_codex_history(runtime,None);
+        if let Some(native)=self.native.lock().unwrap().get_mut(runtime) {native.thread=thread.into();native.subscribed=false;native.pending_sync=false;native.syncing=false;native.retry_at=Instant::now();}
         for old in previous.into_iter().filter(|old|old!=thread) { let _ = self.call("thread/unsubscribe",json!({"threadId":old})).await; }
-        if persist { self.call("thread/name/set",json!({"threadId":thread,"name":response["thread"]["name"].as_str().unwrap_or("sTerm Agent")})).await?; }
-        let loaded = self.call("thread/resume",json!({"threadId":thread,"excludeTurns":true})).await;
-        match loaded {
-            Ok(response) => self.hydrate(runtime,thread,&response).await,
-            Err(message) => { let _=self.hub.apply(runtime,thread,vec![Event::Error{message:message.clone()}]); Err(message) }
-        }
+        self.configure(runtime,thread,response).await?;
+        if !fresh {self.restore_turn(runtime,thread).await;}
+        let mut native=self.native.lock().unwrap();
+        let session=native.get_mut(runtime).filter(|session|session.peer==peer&&session.reply.is_some()).ok_or("原生终端连接已替换")?;
+        session.pending_sync=!fresh;
+        Ok(())
     }
 
     async fn continue_blocked(&self, thread:&str, command:&Command, turn:&str, review:&str)->Result<(),String> {
@@ -297,7 +393,7 @@ impl Client {
     }
 
     async fn release_thread(&self, thread: &str) -> Result<(), String> {
-        let turns = self.call("thread/turns/list", json!({"threadId":thread,"limit":1,"sortDirection":"desc"})).await?;
+        let turns = self.call("thread/turns/list", json!({"threadId":thread,"limit":1,"sortDirection":"desc"})).await.unwrap_or(Value::Null);
         for turn in turns["data"].as_array().into_iter().flatten().filter(|turn| turn["status"] == "inProgress") {
             let id = turn["id"].as_str().ok_or("Codex 活跃回合没有标识")?;
             self.call("turn/interrupt", json!({"threadId":thread,"turnId":id})).await?;
@@ -306,7 +402,7 @@ impl Client {
         Ok(())
     }
 
-    async fn hydrate(&self, runtime: &str, thread: &str, response: &Value) -> Result<(), String> {
+    async fn configure(&self, runtime: &str, thread: &str, response: &Value) -> Result<(), String> {
         let mut models: Vec<String> = self.call("model/list", json!({})).await.ok().and_then(|v| v["data"].as_array().cloned()).unwrap_or_default()
             .iter().filter_map(|m| m["model"].as_str().map(str::to_string)).collect();
         if let Some(model) = response["model"].as_str() { if !models.iter().any(|item| item == model) { models.push(model.into()); } }
@@ -319,21 +415,21 @@ impl Client {
         let _=self.hub.apply(runtime,thread,vec![Event::Metadata{value:json!({"title":title,"cwd":cwd})}]);
         self.load_permissions(runtime,thread,response).await;
         self.refresh_queue(runtime,thread).await;
-        self.refresh(runtime, thread).await;
-        if let Ok(turns) = self.call("thread/turns/list", json!({"threadId":thread,"limit":1,"sortDirection":"desc"})).await {
-            if let Some(turn) = turns["data"].as_array().and_then(|rows| rows.first()) {
-                let (state,activity)=if turn["status"]=="inProgress"{("running",json!({}))}else{mapping::terminal_state(turn)};
-                let mut events=vec![Event::Turn{value:super::presentation::turn(turn,"")},Event::Activity{value:activity},Event::State{state:state.into(),turn_id:if state=="running"{turn["id"].as_str().unwrap_or_default().into()}else{String::new()}}];
-                if state!="running"{
-                    for interaction in self.hub.snapshot(runtime,false)?.interactions.into_iter().filter(|i|i.agent_id.is_empty()&&i.kind!="asyncQuestion"){events.push(Event::Resolved{id:interaction.id});}
-                }
-                self.hub.apply(runtime,thread,events)?;
-            }
-        }
         Ok(())
     }
+
+    async fn restore_turn(&self,runtime:&str,thread:&str) {
+        let Ok(turns)=self.call("thread/turns/list",json!({"threadId":thread,"limit":1,"sortDirection":"desc"})).await else {return};
+        if let Some(turn)=turns["data"].as_array().and_then(|rows|rows.first()) {
+            let (state,activity)=if turn["status"]=="inProgress" {("running",json!({}))} else {mapping::terminal_state(turn)};
+            let _=self.hub.apply(runtime,thread,vec![Event::Turn{value:super::presentation::turn(turn,"")},Event::Activity{value:activity},
+                Event::State{state:state.into(),turn_id:if state=="running" {turn["id"].as_str().unwrap_or_default().into()} else {String::new()}}]);
+        }
+    }
+
     async fn execute(&self, thread: &str, command: &Command) -> Result<(), String> {
         if thread != command.session_id || !self.is_current(&command.runtime_id,thread) { return Err("原生会话已切换，操作已取消".into()); }
+        if self.native.lock().unwrap().get(&command.runtime_id).is_some_and(|native|native.thread!=thread||native.reply.is_none()) {return Err("原生终端连接已断开或正在切换，操作未发送".into());}
         self.hub.claim(&command.runtime_id, command)?;
         match &command.action {
             Action::SendText { text } => { self.call("turn/start", json!({"threadId":thread,"input":[{"type":"text","text":text}]})).await?; }
@@ -432,8 +528,11 @@ impl Client {
             let mut rows = map_history(&entries);
             if let Ok(session) = self.hub.snapshot(runtime,false) {
                 if session.session_id != thread { return; }
+                let active_turn=session.turn_id.clone();
+                let live=["running","waiting","retrying"].contains(&session.state.as_str());
                 for current in session.items.into_iter().filter(|item|item.agent_id.is_empty()) {
-                    if before.iter().find(|item|item.id==current.id).is_none_or(|previous|serde_json::to_value(previous).ok()!=serde_json::to_value(&current).ok()) {
+                    if live && !active_turn.is_empty() && current.turn_id==active_turn
+                        || before.iter().find(|item|item.id==current.id).is_none_or(|previous|serde_json::to_value(previous).ok()!=serde_json::to_value(&current).ok()) {
                         if let Some(index)=rows.iter().position(|item|item.id==current.id) { rows[index]=current; } else { rows.push(current); }
                     }
                 }
@@ -453,8 +552,19 @@ impl Client {
     }
 
     fn notification(self: &Arc<Self>, value: Value) {
+        self.notification_from(value,None);
+    }
+
+    fn notification_from(self:&Arc<Self>,value:Value,native_peer:Option<(&str,u64)>) {
         let method=value["method"].as_str().unwrap_or_default();
         let p=&value["params"];
+        let native_reply=if let Some((runtime,peer))=native_peer {
+            let mut native=self.native.lock().unwrap();
+            let Some(session)=native.get_mut(runtime).filter(|session|session.peer==peer&&session.reply.is_some()) else {return};
+            if session.thread.is_empty() || p["threadId"].as_str()!=Some(session.thread.as_str()) {return;}
+            if !session.subscribed && matches!(method,"turn/started"|"item/started"|"item/completed"|"turn/completed") {session.pending_sync=true;}
+            session.reply.clone()
+        } else {None};
         // 子线程仅挂到已接入父线程，不能因广播泄漏其他会话内容。
         if method=="thread/started" {
             let child=&p["thread"];
@@ -480,6 +590,9 @@ impl Client {
         }
         let binding=self.bindings.lock().unwrap().get(thread).cloned();
         let Some((runtime,root))=binding else{return};
+        // 主会话以 TUI 实际接入的连接为准，独立历史订阅不能重复追加正文或争抢原生审批。
+        if native_peer.is_none() && thread==root && self.native.lock().unwrap().contains_key(&runtime) {return;}
+        let reply=native_reply.unwrap_or_else(||self.tx.clone());
         let agent=if thread==root{""}else{thread};
         let turn=p["turnId"].as_str().unwrap_or_default();
         let event_turn=p["turn"]["id"].as_str().unwrap_or(turn);
@@ -491,15 +604,16 @@ impl Client {
         let mut events=vec![];
         if value.get("id").is_some(){
             if method=="item/tool/call" {
-                let _=self.tx.try_send(json!({"id":value["id"],"result":{"success":false,"contentItems":[{"type":"inputText","text":"sTerm does not implement this dynamic tool. No action was executed."}]}}));
+                if native_peer.is_some() {return;}
+                let _=reply.try_send(json!({"id":value["id"],"result":{"success":false,"contentItems":[{"type":"inputText","text":"sTerm does not implement this dynamic tool. No action was executed."}]}}));
                 events.push(Event::Notice{value:json!({"id":format!("unsupported:{}",value["id"]),"agentId":agent,"title":"工具调用未执行","message":"当前客户端未实现此动态工具，已向 Codex 返回失败。","severity":"warning"})});
             } else {
             let id=format!("{thread}:{}",value["id"]);
             if let Some(interaction)=mapping::request(method,&id,p,agent){
-                self.approvals.lock().unwrap().entry(id).or_insert(PendingApproval{native_id:value["id"].clone(),params:p.clone(),interaction:interaction.clone(),waiter:None,sent:false});
+                self.approvals.lock().unwrap().entry(id).or_insert(PendingApproval{native_id:value["id"].clone(),params:p.clone(),interaction:interaction.clone(),waiter:None,sent:false,reply:reply.clone(),peer:native_peer.map(|(_,peer)|peer)});
                 events.push(Event::Interaction{interaction});
             } else {
-                let _=self.tx.try_send(json!({"id":value["id"],"error":{"code":-32601,"message":"sTerm does not implement this host callback"}}));
+                if native_peer.is_none() {let _=reply.try_send(json!({"id":value["id"],"error":{"code":-32601,"message":"sTerm does not implement this host callback"}}));}
             }
             }
         } else {
@@ -644,15 +758,15 @@ impl Client {
             return Ok(());
         }
         let (tx,rx)=oneshot::channel();
-        let (native_id,result)={
+        let (native_id,result,reply)={
             let mut pending=self.approvals.lock().unwrap();
             let request=pending.get_mut(id).ok_or("交互已处理或失效")?;
             if request.sent{return Err("已有回复正在确认".into())}
             let result=mapping::response(&request.interaction,&request.params,response)?;
             request.sent=true;request.waiter=Some(tx);
-            (request.native_id.clone(),result)
+            (request.native_id.clone(),result,request.reply.clone())
         };
-        self.tx.send(json!({"id":native_id,"result":result})).await.map_err(|_|"Codex 后端已断开")?;
+        reply.send(json!({"id":native_id,"result":result})).await.map_err(|_|"Codex 后端已断开")?;
         tokio::time::timeout(std::time::Duration::from_secs(8),rx).await.map_err(|_|"回答结果尚未确认，请核对原生终端")?.map_err(|_|"交互已失效或连接已断开".into())
     }
 
@@ -814,6 +928,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn history_subscription_cannot_erase_the_live_first_turn_even_without_a_new_delta() {
+        let(client,mut rx,runtime)=fixture();
+        client.notification(json!({"method":"turn/started","params":{"threadId":"root","turn":{"id":"turn","status":"inProgress"}}}));
+        client.notification(json!({"method":"item/agentMessage/delta","params":{"threadId":"root","turnId":"turn","itemId":"first","delta":"first chunk"}}));
+        let worker=client.clone();let owner=runtime.clone();
+        let refresh=tokio::spawn(async move {worker.refresh(&owner,"root").await});
+        let wire=rx.recv().await.unwrap();
+        client.waiters.lock().unwrap().remove(&wire["id"].as_u64().unwrap()).unwrap().send(Ok(json!({"data":[],"nextCursor":null}))).unwrap();
+        refresh.await.unwrap();
+        let session=client.hub.snapshot(&runtime,false).unwrap();
+        assert_eq!(session.state,"running");assert_eq!(session.items[0].text,"first chunk");
+        client.notification(json!({"method":"item/agentMessage/delta","params":{"threadId":"root","turnId":"turn","itemId":"first","delta":" tail"}}));
+        assert_eq!(client.hub.snapshot(&runtime,false).unwrap().items[0].text,"first chunk tail");
+    }
+
+    #[tokio::test]
     async fn native_resume_and_new_rebind_web_input_without_crossing_other_terminals() {
         let hub=Arc::new(super::super::hub::Hub::default());let(runtime,token)=hub.register("codex",1,2,"D:/isolated".into());
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let endpoint=format!("ws://{}",listener.local_addr().unwrap());
@@ -850,14 +980,20 @@ mod tests {
             if let Some(origin)=origin{request.headers_mut().insert("origin",HeaderValue::from_str(origin).unwrap());}
             assert!(tokio_tungstenite::connect_async(request).await.is_err());
         }
-        let mut request=endpoint.into_client_request().unwrap();request.headers_mut().insert("authorization",HeaderValue::from_str(&format!("Bearer {token}")).unwrap());
+        let mut request=endpoint.as_str().into_client_request().unwrap();request.headers_mut().insert("authorization",HeaderValue::from_str(&format!("Bearer {token}")).unwrap());
         let(mut native,_)=tokio_tungstenite::connect_async(request).await.unwrap();
         for (index,method,target) in [(1,"thread/read","preview"),(2,"thread/resume","resumed"),(3,"thread/start","new-thread")] {
             native.send(Message::Text(json!({"id":index,"method":method,"params":{"threadId":target}}).to_string().into())).await.unwrap();
             let message=tokio::time::timeout(std::time::Duration::from_secs(3),native.next()).await.unwrap().unwrap().unwrap();
             let response:Value=serde_json::from_str(message.to_text().unwrap()).unwrap();assert!(response.get("error").is_none(),"{response}");
             if method=="thread/read"{assert_eq!(hub.snapshot(&runtime,false).unwrap().session_id,"original");continue;}
-            let current=hub.snapshot(&runtime,true).unwrap();assert_eq!(current.session_id,target);assert_eq!(current.items[0].text,format!("history for {target}"));
+            let current=hub.snapshot(&runtime,true).unwrap();assert_eq!(current.session_id,target);
+            if method=="thread/resume" {
+                tokio::time::timeout(Duration::from_secs(3),async {loop {
+                    if hub.snapshot(&runtime,false).unwrap().items.iter().any(|item|item.text==format!("history for {target}")){break;}
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }}).await.unwrap();
+            } else {assert!(current.items.is_empty());}
             let command=Command{id:format!("web-{index}"),runtime_id:runtime.clone(),generation:2,session_id:target.into(),settings_revision:None,action:Action::SendText{text:format!("input-{index}")}};
             hub.submit(command,true).unwrap();
             tokio::time::timeout(std::time::Duration::from_secs(2),async{loop{if observed.lock().unwrap().iter().any(|request|request["method"]=="turn/start"&&request["params"]["threadId"]==target){break;}tokio::time::sleep(std::time::Duration::from_millis(20)).await;}}).await.unwrap();
@@ -877,6 +1013,18 @@ mod tests {
         assert_eq!(hub.snapshot(&runtime,false).unwrap().state,"idle");
         let mut stale=Command{id:"stale".into(),runtime_id:runtime.clone(),generation:2,session_id:"original".into(),settings_revision:None,action:Action::SendText{text:"stale".into()}};
         assert!(hub.submit(stale.clone(),true).is_err());stale.session_id="new-thread".into();assert!(client.execute("original",&stale).await.is_err());
+        native.close(None).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2),async {loop {
+            if hub.snapshot(&runtime,false).unwrap().state=="offline" {break;}
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }}).await.unwrap();
+        let mut request=endpoint.as_str().into_client_request().unwrap();request.headers_mut().insert("authorization",HeaderValue::from_str(&format!("Bearer {token}")).unwrap());
+        let(mut reconnected,_)=tokio_tungstenite::connect_async(request).await.unwrap();
+        reconnected.send(Message::Text(json!({"id":1,"method":"thread/resume","params":{"threadId":"forked"}}).to_string().into())).await.unwrap();
+        let response:Value=serde_json::from_str(reconnected.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();assert!(response.get("error").is_none());
+        assert_eq!(hub.snapshot(&runtime,false).unwrap().state,"idle");
+        assert_eq!(hub.snapshot(&runtime,false).unwrap().session_id,"forked");
+        assert!(!observed.lock().unwrap().iter().any(|request|request["method"]=="thread/name/set"));
         hub.finish(&runtime);hub.finish(&other);
     }
     fn fixture()->(Arc<Client>,mpsc::Receiver<Value>,String){
@@ -884,9 +1032,40 @@ mod tests {
         let(runtime,_)=hub.register("codex",1,2,"D:/isolated".into());
         hub.apply(&runtime,"root",vec![Event::Ready{session_id:"root".into(),model:"mock".into(),models:vec![],capabilities:Capabilities{send:true,approvals:true,..Default::default()}}]).unwrap();
         let(tx,rx)=mpsc::channel(32);
-        let client=Arc::new(Client{tx,waiters:Default::default(),next:AtomicU64::new(1),bindings:Default::default(),approvals:Default::default(),seen_async:Default::default(),gates:Default::default(),hub});
+        let client=Arc::new(Client{tx,waiters:Default::default(),next:AtomicU64::new(1),bindings:Default::default(),approvals:Default::default(),seen_async:Default::default(),gates:Default::default(),hub,
+            connected:AtomicBool::new(true),native:Default::default(),next_peer:AtomicU64::new(1)});
         client.bindings.lock().unwrap().insert("root".into(),(runtime.clone(),"root".into()));
         (client,rx,runtime)
+    }
+
+    #[tokio::test]
+    async fn native_proxy_owns_live_events_and_approval_responses_without_duplicate_streams() {
+        let(client,mut direct,runtime)=fixture();
+        let(tx,mut native)=mpsc::channel(16);
+        let peer=client.native_open(&runtime,tx);
+        client.native.lock().unwrap().get_mut(&runtime).unwrap().thread="root".into();
+        let delta=json!({"method":"item/agentMessage/delta","params":{"threadId":"root","turnId":"turn","itemId":"message","delta":"one"}});
+        client.native_notification(&runtime,peer,delta.clone());
+        client.notification(delta);
+        assert_eq!(client.hub.snapshot(&runtime,false).unwrap().items[0].text,"one");
+        let request=json!({"id":77,"method":"item/commandExecution/requestApproval","params":{"threadId":"root","turnId":"turn","availableDecisions":["accept","cancel"]}});
+        client.native_notification(&runtime,peer,request.clone());
+        client.notification(request);
+        assert_eq!(client.hub.snapshot(&runtime,false).unwrap().interactions.len(),1);
+        let worker=client.clone();let copy=runtime.clone();
+        let response=tokio::spawn(async move {worker.respond(&copy,"root","root:77",&json!({"decision":"accept"})).await});
+        let wire=native.recv().await.unwrap();assert_eq!(wire,json!({"id":77,"result":{"decision":"accept"}}));
+        assert!(direct.try_recv().is_err());
+        client.native_notification(&runtime,peer,json!({"method":"serverRequest/resolved","params":{"threadId":"root","requestId":77}}));
+        assert!(response.await.unwrap().is_ok());
+        let(tx,_next)=mpsc::channel(16);let next=client.native_open(&runtime,tx);
+        client.native.lock().unwrap().get_mut(&runtime).unwrap().thread="root".into();
+        client.native_closed(&runtime,peer);
+        client.native_notification(&runtime,peer,json!({"method":"item/agentMessage/delta","params":{"threadId":"root","itemId":"message","delta":"stale"}}));
+        assert_eq!(client.hub.snapshot(&runtime,false).unwrap().items[0].text,"one");
+        assert!(client.native_live(&runtime,next));
+        client.native_closed(&runtime,next);
+        assert_eq!(client.hub.snapshot(&runtime,false).unwrap().state,"offline");
     }
     #[tokio::test]
     async fn all_native_items_keep_content_and_dynamic_tool_callbacks_fail_without_hanging() {

@@ -76,8 +76,9 @@ class Handler(BaseHTTPRequestHandler):
    if item.get("role")=="user":
     c=item.get("content",[]);texts.append(c if isinstance(c,str) else "".join(p.get("text","") for p in c if isinstance(p,dict)))
   last=texts[-1] if texts else ""
+  title_request="title" in body.get("text",{}).get("format",{}).get("schema",{}).get("properties",{})
   last_user=max((i for i,x in enumerate(body.get("input",[])) if x.get("role")=="user"),default=-1)
-  tool=any(marker in last for marker in ["APPROVAL_","QUESTION_","ASYNC_","SUBAGENT_","BACKGROUND_"]) and not any(x.get("type")=="function_call_output" for x in body.get("input",[])[last_user+1:])
+  tool=not title_request and any(marker in last for marker in ["APPROVAL_","QUESTION_","ASYNC_","SUBAGENT_","BACKGROUND_"]) and not any(x.get("type")=="function_call_output" for x in body.get("input",[])[last_user+1:])
   msgid="msg_"+uuid.uuid4().hex
   response={"id":"resp_"+uuid.uuid4().hex,"object":"response","created_at":int(time.time()),"status":"in_progress","model":body.get("model","probe"),"output":[]}
   self.send_response(200);self.send_header("Content-Type","text/event-stream");self.end_headers()
@@ -112,12 +113,14 @@ class Handler(BaseHTTPRequestHandler):
     item={"id":msgid,"type":"message","status":"in_progress","role":"assistant","content":[]}
     emit("response.output_item.added",output_index=0,item=item)
     emit("response.content_part.added",item_id=msgid,output_index=0,content_index=0,part={"type":"output_text","text":"","annotations":[]})
-    emit("response.output_text.delta",item_id=msgid,output_index=0,content_index=0,delta="STERM_CODEX_A ")
-    if "LONG_" in last or "ASYNC_" in last or "CHILD_" in last:HOLD.wait(20)
+    first=json.dumps({"title":last.rsplit("User prompt:",1)[-1].strip()[:36] or "Isolated Codex task"}) if title_request else "STERM_CODEX_A "
+    second="" if title_request else "STERM_CODEX_B"
+    emit("response.output_text.delta",item_id=msgid,output_index=0,content_index=0,delta=first)
+    if not title_request and ("LONG_" in last or "ASYNC_" in last or "CHILD_" in last):HOLD.wait(20)
     time.sleep(.25)
-    emit("response.output_text.delta",item_id=msgid,output_index=0,content_index=0,delta="STERM_CODEX_B")
-    item={**item,"status":"completed","content":[{"type":"output_text","text":"STERM_CODEX_A STERM_CODEX_B","annotations":[]}]}
-    emit("response.output_text.done",item_id=msgid,output_index=0,content_index=0,text="STERM_CODEX_A STERM_CODEX_B")
+    emit("response.output_text.delta",item_id=msgid,output_index=0,content_index=0,delta=second)
+    item={**item,"status":"completed","content":[{"type":"output_text","text":first+second,"annotations":[]}]}
+    emit("response.output_text.done",item_id=msgid,output_index=0,content_index=0,text=first+second)
     emit("response.output_item.done",output_index=0,item=item)
    emit("response.completed",response={**response,"status":"completed","output":[item],"usage":{"input_tokens":25,"output_tokens":10,"total_tokens":35}})
   except (BrokenPipeError,ConnectionResetError,ConnectionAbortedError):pass
