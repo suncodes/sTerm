@@ -41,6 +41,13 @@ pub fn start(app: AppHandle) {
 async fn run(app: &AppHandle, command: &Value) -> Result<Value, String> {
     let state = app.state::<State>();
     match command["action"].as_str().unwrap_or_default() {
+        "feishu" => { crate::feishu::debug_enable(app,command["port"].as_u64().ok_or("port")? as u16); Ok(json!({})) }
+        "ssh" => {
+            crate::ssh::debug_connect(app,command["tab"].as_u64().ok_or("tab")? as u32,command["port"].as_u64().ok_or("port")? as u16,command["fingerprint"].as_str().ok_or("fingerprint")?).await?;
+            Ok(json!({}))
+        }
+        "ssh_write" => { app.state::<crate::ssh::State>().write(command["tab"].as_u64().ok_or("tab")? as u32,2,command["data"].as_str().ok_or("data")?)?; Ok(json!({})) }
+        "ssh_close" => { crate::ssh::debug_close(app,command["tab"].as_u64().ok_or("tab")? as u32); Ok(json!({})) }
         "shell" => {
             let tab=command["tab"].as_u64().ok_or("tab")? as u32;
             crate::pty_spawn(app.clone(),app.state::<crate::AppState>(),tab,2,command["shell"].as_str().unwrap_or("pwsh").into(),Some(command["cwd"].as_str().ok_or("cwd")?.into()),130,38).await?;
@@ -112,6 +119,8 @@ async fn run(app: &AppHandle, command: &Value) -> Result<Value, String> {
         }
         "pair" => Ok(crate::remote::remote_pair(app.state::<crate::remote::RemoteState>(),command["origin"].as_str().ok_or("origin")?.into())?),
         "stop" => {
+            app.state::<crate::ssh::State>().close_all();
+            app.state::<crate::feishu::State>().stop();
             app.state::<crate::AppState>().ptys.kill_all();
             app.state::<State>().stop();
             app.state::<crate::remote::RemoteState>().stop();

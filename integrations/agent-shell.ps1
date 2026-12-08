@@ -35,9 +35,32 @@ function Invoke-sTermAgent {
         } catch { Write-Verbose "sTerm Agent 状态同步已断开" }
     }
 }
-if ($Agent) {
+function Invoke-sTermWsl {
+    param([object[]]$NativeArguments)
+    $nativeArguments = @($NativeArguments | ForEach-Object { [string]$_ })
+    $requestHeaders = @{ Authorization = "Bearer " + $env:STERM_SHELL_TOKEN }
+    $managed = $false
+    try {
+        $request = @{args=$nativeArguments;cwd=$ExecutionContext.SessionState.Path.CurrentLocation.ToString()} | ConvertTo-Json -Compress
+        $launch = Invoke-RestMethod -Uri ($env:STERM_SHELL_BRIDGE + "/wsl") -Method Post -Headers $requestHeaders -ContentType "application/json; charset=utf-8" -Body $request -TimeoutSec 45
+        if (-not $launch.passthrough) { $nativeArguments = @($launch.args); $managed = $true }
+    } catch { Write-Host "sTerm：WSL Agent 正文接入未启用，继续原生 WSL。" -ForegroundColor DarkGray }
+    try {
+        & "$env:WINDIR/System32/wsl.exe" @nativeArguments
+        $global:LASTEXITCODE = $LASTEXITCODE
+    } finally {
+        if ($managed) {
+            try { Invoke-RestMethod -Uri ($env:STERM_SHELL_BRIDGE + "/linux-finish") -Method Post -Headers $requestHeaders -TimeoutSec 5 | Out-Null }
+            catch { Write-Verbose "sTerm WSL 接入已断开" }
+        }
+    }
+}
+if ($Agent -eq "wsl") {
+    Invoke-sTermWsl -NativeArguments $args
+} elseif ($Agent) {
     Invoke-sTermAgent -Kind $Agent -NativeArguments $args
 } else {
     function global:claude { Invoke-sTermAgent -Kind "claude" -NativeArguments $args }
     function global:codex { Invoke-sTermAgent -Kind "codex" -NativeArguments $args }
+    function global:wsl { Invoke-sTermWsl -NativeArguments $args }
 }

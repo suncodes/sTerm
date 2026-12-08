@@ -76,7 +76,7 @@ async function main(): Promise<void> {
     panesEl: document.getElementById("panes")!,
     shell,
     onAgent: (session, agent) => agentFlow(session, agent, store),
-    onAgentEvent: (session, event) => { if (!session.isSsh) notifications.report(session, event); },
+    onAgentEvent: (session, event) => notifications.report(session, event),
     onSidebarToggle: toggleSidebar,
     onSearchOpen: () => openSearch(),
     onSessionsChange: (manager) => {

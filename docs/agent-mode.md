@@ -20,6 +20,22 @@
 
 ## 启动兼容范围
 
+### WSL / SSH Linux 正文
+
+本轮新增 Linux 正文接入，已在 Ubuntu 24.04 x86_64、Python 3.12、Claude Code 2.1.322 与 Codex CLI 0.173.0 上隔离验证。Linux 启动包装要求 Python 3.9+ 与 bash；其他 Agent 版本继续原生 CLI，并提示未接入原因。
+
+- WSL：更新应用后新建 PowerShell 或 CMD 标签，输入 `wsl`，或 `wsl -d Ubuntu-24.04 --cd /work/project`；进入受控 bash 后照常输入 `claude` / `codex`。应用不修改 Linux 的 Shell profile 或全局 PATH。旧版 WSL 的目录差异由 Linux Shell 内切换目录处理。
+- SSH：在 sTerm 内置 SSH 连接中新建或重新连接标签。服务器允许额外 exec 通道、具备 Python 3.9+ 与 bash 时自动加载会话级包装；认证与 MFA 仍只在电脑端处理。辅助进程不可用时保留普通终端和终端分享。
+- 开启自动接入，并启用远程访问或飞书实时进展后，通过上述包装启动 / 恢复的会话可以提供正文。网页查看还需允许分享，飞书另按通知设置判断。
+- 首期 Linux Agent 页面为只读；原生终端继续支持输入和审批，网页不提供结构化发送、停止、审批、模型或权限操作。SSH 原始终端仍可按分享权限接管；飞书 SSH 续问暂不支持。
+- 会话最近历史来自所在环境的原生接口，支持原生新建 / 清空和恢复后的身份切换。Linux Claude 不向 Windows 传入本地文件路径来读取历史；完整历史分页与附件不在本期范围。
+- 辅助资源在 Linux 用户的 `~/.local/share/sterm/runtime/<随机标识>` 内，正常退出时清理本次资源。Codex 后端由对应终端的辅助进程持有，不连接 Windows app-server，也不接管已有 daemon。
+- `wsl.exe` 完整路径、直接调用 Linux 可执行文件绕过函数、外部 `ssh.exe`、嵌套 SSH 和 tmux / screen 的自动接入不在首期保证范围。已有未接入进程需退出后通过包装恢复。
+
+受控 SSH、Chrome、飞书模拟投递的实际结果与未执行项见 [测试记录](wsl-ssh-agent/06-测试记录.md)。
+
+### Windows 原生 CLI
+
 - Claude 普通交互、常用参数及原生 --resume 通过本次 --plugin-dir 加载桥接。
 - Codex 普通启动、单个初始 prompt、resume 会话 ID、-m / --model、-s / --sandbox、-a / --ask-for-approval、-C / --cd、--no-alt-screen 可接入。
 - 接入后的 Codex TUI 显式携带 -C 与本次解析后的绝对工作目录，原生 /resume 默认按该目录筛选。用户指定的相对目录先按当前 Shell 目录解析；历史列表与选择器由原生 CLI 提供，保留主动查看全部历史的入口。
@@ -67,7 +83,7 @@ Claude 追加提示只表示原生接受，不保证已经执行；Codex 的队�
 
 sTerm 复用一个对外网页入口、配对 Cookie、访问码、Origin 校验及隧道。内部有一个 Shell 启动桥、一个共用 Claude Mod 桥，以及一个供多个 Codex thread 使用的认证 loopback app-server；浏览器不直接访问这些端口。
 
-启动包装生成在应用数据目录 agent-runtime/shell，通过当前 Shell 的函数或局部 PATH 加载。凭据绑定当前 sTerm 实例、终端标签和代际；退出后失效。直接输入完整 exe 路径、WSL 或 SSH 不经过本地包装。
+Windows 启动包装生成在应用数据目录 agent-runtime/shell，通过当前 Shell 的函数或局部 PATH 加载。凭据绑定当前 sTerm 实例、终端标签和代际；退出后失效。WSL 的 `wsl` 包装通过独立进程管道加载 Linux 会话包装；内置 SSH 通过同一认证连接的独立 exec 通道加载。直接输入完整 exe 路径或外部 SSH 不经过这些入口。
 
 Claude Mod 位于 agent-runtime/claude/<runtimeId>，本次启动通过 --plugin-dir 加载；桥接令牌通过独立子进程环境传入。Codex 后端使用认证令牌，命令行仅传摘要；每个 TUI 使用独立 runtime 令牌接入本机代理，代理持有上游令牌。模型 API Key 不发给网页。
 

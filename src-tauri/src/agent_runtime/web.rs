@@ -65,6 +65,7 @@ fn image_mime(bytes:&[u8])->Option<&'static str>{
 async fn media(State(hub):State<Arc<RemoteHub>>,headers:HeaderMap,Path(id):Path<String>,Query(query):Query<Media>)->Result<Response,StatusCode>{
     check(&hub,&headers)?;
     let agent=hub.agent_hub().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    if agent.is_remote(&id) { return Err(StatusCode::NOT_FOUND); }
     let session=agent.snapshot(&id,true).map_err(|_|StatusCode::NOT_FOUND)?;
     let item=session.items.iter().find(|item|item.id==query.item&&item.kind=="image").ok_or(StatusCode::NOT_FOUND)?;
     let path=item.data["savedPath"].as_str().or(item.data["path"].as_str()).ok_or(StatusCode::NOT_FOUND)?;
@@ -83,6 +84,7 @@ async fn media(State(hub):State<Arc<RemoteHub>>,headers:HeaderMap,Path(id):Path<
 async fn task_output(State(hub):State<Arc<RemoteHub>>,headers:HeaderMap,Path((id,task_id)):Path<(String,String)>)->Result<Json<Value>,StatusCode>{
     check(&hub,&headers)?;
     let agent=hub.agent_hub().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    if agent.is_remote(&id) { return Err(StatusCode::NOT_FOUND); }
     let session=agent.snapshot(&id,true).map_err(|_|StatusCode::NOT_FOUND)?;
     let task=session.tasks.iter().find(|task|task.id==task_id&&task.kind=="shell").ok_or(StatusCode::NOT_FOUND)?;
     let path=task.data["outputFile"].as_str().ok_or(StatusCode::NOT_FOUND)?;

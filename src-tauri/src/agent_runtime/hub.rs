@@ -21,6 +21,7 @@ pub struct Record {
     changes: VecDeque<Change>,
     history: Option<Source>,
     history_key: uuid::Uuid,
+    environment: String,
 }
 
 #[derive(Default)]
@@ -90,6 +91,14 @@ fn encoded_size(value: &impl serde::Serialize) -> usize { serde_json::to_vec(val
 
 impl Hub {
     pub fn register(&self, agent: &str, tab_id: u32, generation: u32, cwd: String) -> (String, String) {
+        self.register_environment(agent, tab_id, generation, cwd, String::new(), false)
+    }
+
+    pub(super) fn register_remote(&self, agent: &str, tab: u32, generation: u32, cwd: String, environment: String) -> (String, String) {
+        self.register_environment(agent, tab, generation, cwd, environment, true)
+    }
+
+    fn register_environment(&self, agent: &str, tab_id: u32, generation: u32, cwd: String, environment: String, read_only: bool) -> (String, String) {
         let id = uuid::Uuid::new_v4().to_string();
         let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
         let session = Session {
@@ -97,7 +106,7 @@ impl Hub {
             runtime_id: id.clone(), session_id: String::new(), tab_id, generation, agent: agent.into(),
             title: format!("{agent} · {}", std::path::Path::new(&cwd).file_name().unwrap_or_default().to_string_lossy()),
             cwd, model: String::new(), models: Vec::new(), policy: String::new(), state: "connecting".into(),
-            turn_id: String::new(), seq: 0, settings_revision: 0, shared: false, allow_control: false,
+            turn_id: String::new(), seq: 0, settings_revision: 0, shared: false, allow_control: false, read_only,
             capabilities: Capabilities::default(), items: Vec::new(), approvals: Vec::new(), error: None,
             interactions:Vec::new(), tasks:Vec::new(), permissions:json!({}), queued_inputs:Vec::new(), activity:json!({}),
             turns:Vec::new(), notices:Vec::new(), metadata:json!({}), clock_ms:super::presentation::now_ms(), history_available:false,
@@ -105,7 +114,7 @@ impl Hub {
         let mut inner = self.inner.lock().unwrap();
         inner.records.insert(id.clone(), Record { session, suspended: false, token: token.clone(), last_seen: Instant::now(),
             pending: VecDeque::new(), commands: HashMap::new(), order: VecDeque::new(), changes: VecDeque::new(),
-            history: None, history_key: uuid::Uuid::new_v4() });
+            history: None, history_key: uuid::Uuid::new_v4(), environment });
         inner.revision += 1;
         drop(inner); self.changed.notify_waiters();
         (id, token)
@@ -113,11 +122,11 @@ impl Hub {
 
     pub fn list(&self, remote: bool) -> Value {
         let inner = self.inner.lock().unwrap();
-        let mut rows: Vec<_> = inner.records.values().filter(|r| !remote || r.session.shared).map(|r| {
+        let mut rows: Vec<_> = inner.records.values().filter(|r| (!remote || r.session.shared) && (!r.session.read_only || !r.session.session_id.is_empty())).map(|r| {
             let s = &r.session;
             json!({"runtimeId":s.runtime_id,"sessionId":s.session_id,"tabId":s.tab_id,"generation":s.generation,
                 "agent":s.agent,"title":s.title,"cwd":s.cwd,"model":s.model,"state":s.state,
-                "shared":s.shared,"allowControl":s.allow_control,"seq":s.seq})
+                "shared":s.shared,"allowControl":s.allow_control,"readOnly":s.read_only,"seq":s.seq})
         }).collect();
         rows.sort_by_key(|s| s["runtimeId"].as_str().unwrap_or_default().to_string());
         json!({ "revision": inner.revision, "sessions": rows })
@@ -178,7 +187,7 @@ impl Hub {
         if record.session.generation != generation { return Err("会话已替换".into()); }
         if record.session.shared != shared { record.history_key = uuid::Uuid::new_v4(); }
         record.session.shared = shared;
-        record.session.allow_control = shared && control;
+        record.session.allow_control = shared && control && !record.session.read_only;
         if !record.session.allow_control {
             Self::cancel_pending(record, "网页操作权限已撤销");
         }
@@ -237,6 +246,7 @@ impl Hub {
         let s = &record.session;
         if record.suspended { return Err("原生会话正在切换，请等待同步完成".into()); }
         if s.generation != command.generation || s.session_id != command.session_id { return Err("会话已替换，请刷新".into()); }
+        if s.read_only { return Err("当前 Linux Agent 仅支持正文查看".into()); }
         if remote && (!s.shared || !s.allow_control) { return Err("电脑端尚未允许操作此会话".into()); }
         if command.id.is_empty() || command.id.len() > 100 { return Err("无效的操作标识".into()); }
         if let Some((old, receipt, _)) = record.commands.get(&command.id) {
@@ -320,10 +330,20 @@ impl Hub {
         self.apply_checked(id,session_id,Some(previous.unwrap_or(session_id)),events,transcript)
     }
 
-    fn apply_checked(&self, id: &str, session_id: &str, previous: Option<&str>, events: Vec<Event>, transcript: Option<Transcript>) -> Result<(),String> {
+    fn apply_checked(&self, id: &str, session_id: &str, previous: Option<&str>, mut events: Vec<Event>, transcript: Option<Transcript>) -> Result<(),String> {
         let mut inner = self.inner.lock().unwrap();
         let Inner { records, revision, turn_starts } = &mut *inner;
+        let current = records.get(id).ok_or("会话已结束")?;
+        let environment = current.environment.as_str();
+        let agent = current.session.agent.as_str();
+        if !environment.is_empty() && records.iter().any(|(owner,record)|owner != id && record.environment == environment
+            && record.session.agent == agent && record.session.session_id == session_id && record.session.state != "exited") { return Err("此原生会话已由同一环境的另一终端接入".into()); }
         let record = records.get_mut(id).ok_or("会话已结束")?;
+        if record.session.read_only {
+            for event in &mut events {
+                if let Event::Ready { capabilities, .. } = event { *capabilities = Capabilities::default(); }
+            }
+        }
         if record.session.state=="exited"{return Err("Agent 已结束，拒绝迟到事件".into())}
         if record.suspended && !events.iter().any(|event|matches!(event,Event::Ready{..}|Event::Error{..}|Event::Result{..})) { return Err("原生会话正在切换".into()); }
         if events.iter().any(|e| matches!(e, Event::Ready { session_id: id, .. } if id != session_id)) { return Err("会话身份不匹配".into()); }
@@ -519,6 +539,7 @@ impl Hub {
     pub fn claim(&self, runtime: &str, command: &Command) -> Result<(), String> {
         let mut inner = self.inner.lock().unwrap();
         let record = inner.records.get_mut(runtime).ok_or("会话已结束")?;
+        if record.session.read_only { return Err("当前 Linux Agent 仅支持正文查看".into()); }
         let (original, receipt, remote) = record.commands.get(&command.id).ok_or("操作已过期")?;
         if receipt.status != "pending" { return Err("操作已取消或已执行".into()); }
         if command.runtime_id != runtime || serde_json::to_value(original).ok() != serde_json::to_value(command).ok() { return Err("操作内容不匹配".into()); }
@@ -628,7 +649,18 @@ impl Hub {
     }
 
     pub fn has_session(&self, agent: &str, native_id: &str) -> bool {
-        self.inner.lock().unwrap().records.values().any(|r| r.session.agent == agent && r.session.session_id == native_id && r.session.state != "exited")
+        self.has_environment_session(agent, native_id, "")
+    }
+
+    pub(super) fn has_environment_session(&self, agent: &str, native_id: &str, environment: &str) -> bool {
+        self.inner.lock().unwrap().records.values().any(|r| r.environment == environment && r.session.agent == agent && r.session.session_id == native_id && r.session.state != "exited")
+    }
+
+    pub(super) fn owned_in_environment(&self, runtime: &str, agent: &str, native_id: &str) -> bool {
+        let inner = self.inner.lock().unwrap();
+        let Some(current) = inner.records.get(runtime) else { return false };
+        inner.records.iter().any(|(id,record)| id != runtime && record.environment == current.environment
+            && record.session.agent == agent && record.session.session_id == native_id && record.session.state != "exited")
     }
 
     #[cfg(test)]
@@ -637,6 +669,10 @@ impl Hub {
     }
 
     pub fn is_alive(&self, id: &str) -> bool { self.inner.lock().unwrap().records.get(id).is_some_and(|record| record.session.state != "exited") }
+
+    pub(super) fn is_remote(&self, id: &str) -> bool {
+        self.inner.lock().unwrap().records.get(id).is_some_and(|record|!record.environment.is_empty())
+    }
 
     pub fn expire_connections(&self) {
         let ids: Vec<_> = self.inner.lock().unwrap().records.iter()
@@ -651,6 +687,35 @@ pub type SharedHub = Arc<Hub>;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn linux_sessions_are_scoped_by_environment_and_reject_all_structured_operations() {
+        let hub = Hub::default();
+        let (first, _) = hub.register_remote("codex", 1, 2, "/work".into(), "wsl:ubuntu:1000".into());
+        let (second, _) = hub.register_remote("codex", 3, 2, "/work".into(), "ssh:other".into());
+        assert!(hub.list(false)["sessions"].as_array().unwrap().is_empty());
+        for runtime in [&first, &second] {
+            hub.apply(runtime, "native", vec![Event::Ready { session_id:"native".into(), model:"probe".into(), models:vec![],
+                capabilities:Capabilities { send:true, approvals:true, stop:true, ..Default::default() } },
+                Event::State { state:"idle".into(), turn_id:String::new() }]).unwrap();
+            hub.share(runtime,2,true,true).unwrap();
+            assert!(!hub.snapshot(runtime,true).unwrap().capabilities.send);
+            assert!(hub.snapshot(runtime,true).unwrap().read_only);
+            assert!(hub.is_remote(runtime));
+            let reply = Command { id:"write".into(), runtime_id:runtime.clone(), generation:2, session_id:"native".into(), settings_revision:None,
+                action:Action::RespondInteraction { request_id:"unknown".into(), response:json!({}) } };
+            assert!(hub.submit(reply,true).unwrap_err().contains("仅支持正文查看"));
+        }
+        assert!(!hub.has_session("codex","native"));
+        assert!(hub.has_environment_session("codex","native","wsl:ubuntu:1000"));
+        assert!(hub.has_environment_session("codex","native","ssh:other"));
+        let (third, _) = hub.register_remote("codex",5,2,"/work".into(),"wsl:ubuntu:1000".into());
+        assert!(hub.owned_in_environment(&third,"codex","native"));
+        assert!(hub.apply(&third,"native",vec![Event::Ready{session_id:"native".into(),model:String::new(),models:vec![],capabilities:Capabilities::default()}]).is_err());
+        assert!(!hub.owned_in_environment(&first,"codex","native"));
+        hub.retire(1,2);
+        assert!(!hub.has_environment_session("codex","native","wsl:ubuntu:1000"));
+        assert!(hub.has_environment_session("codex","native","ssh:other"));
+    }
     #[test]
     fn bridge_session_replacement_is_atomic_and_late_snapshots_cannot_restore_old_identity() {
         let(hub,id,_)=ready();hub.share(&id,2,true,true).unwrap();

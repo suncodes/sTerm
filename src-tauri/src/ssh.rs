@@ -32,6 +32,46 @@ pub(crate) mod profiles;
 mod tests;
 mod totp;
 
+#[cfg(debug_assertions)]
+pub(crate) async fn debug_connect(app: &tauri::AppHandle, tab: u32, port: u16, fingerprint: &str) -> Result<(), String> {
+    use tauri::Emitter;
+    let hosts = crate::app_dirs::directory(app,"data")?.join("ssh-fixture-hosts.json");
+    let values = BTreeMap::from([(format!("[127.0.0.1]:{port}"), fingerprint.to_string())]);
+    crate::storage::write(&hosts,&serde_json::to_vec(&values).map_err(|error|error.to_string())?,false)?;
+    let callback_app = app.clone();
+    let on_event = Channel::new(move |body| {
+        let value: serde_json::Value = body.deserialize()?;
+        match value["type"].as_str() {
+            Some("prompt") => {
+                let answers = if value["prompt"]["type"] == "password" { vec!["sterm-fixture".into()] } else { vec![] };
+                let _ = callback_app.state::<State>().respond(tab,2,value["request"].as_str().unwrap_or_default(),answers,false);
+            }
+            Some("output") => {
+                let _ = callback_app.emit("pty-output",serde_json::json!({"id":tab,"generation":2,"data":value["data"]}));
+                if let Some(encoded) = value["data"].as_str() {
+                    if let Ok(data) = base64::engine::general_purpose::STANDARD.decode(encoded) {
+                        let text = String::from_utf8_lossy(&data);
+                        if text.contains("\x1b]7501;?") { let _ = callback_app.state::<State>().write(tab,2,"\x1b]7501;?\x1b\\"); }
+                        if text.contains("\x1b[6n") { let _ = callback_app.state::<State>().write(tab,2,"\x1b[1;1R"); }
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    });
+    app.state::<State>().connect_managed(tab,2,Options{host:"127.0.0.1".into(),port,username:"probe".into(),identity_file:None},
+        Size{cols:130,rows:38},SessionFiles{hosts,profile:None},on_event,Some(app.clone()))?;
+    for _ in 0..300 {
+        if app.state::<State>().0.lock().unwrap().get(&tab).is_some_and(|entry|entry.ready.load(Ordering::Relaxed)) { return Ok(()); }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Err("SSH 隔离连接超时".into())
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn debug_close(app: &tauri::AppHandle, tab: u32) { app.state::<State>().close(tab,2); }
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Options {
@@ -299,6 +339,7 @@ struct Connection {
     ready: Arc<AtomicBool>,
     actions: mpsc::Sender<TerminalAction>,
     stop: oneshot::Sender<()>,
+    agent: Mutex<crate::agent_turn::AgentTurn>,
 }
 
 impl Connection {
@@ -312,7 +353,28 @@ impl Connection {
 pub struct State(Arc<Mutex<HashMap<u32, Connection>>>);
 
 impl State {
+    pub fn has_generation(&self, id: u32, generation: u32) -> bool {
+        self.0.lock().unwrap().get(&id).is_some_and(|entry| entry.generation == generation)
+    }
+
+    pub fn write(&self, id: u32, generation: u32, data: &str) -> Result<(), String> {
+        self.send(id, generation, TerminalAction::Input(data.into()))
+    }
+
+    pub fn report_agent_event(&self, id: u32, generation: u32, agent: &str, event: crate::agent_turn::AgentEvent) -> bool {
+        self.0.lock().unwrap().get(&id).filter(|entry|entry.generation == generation)
+            .is_some_and(|entry|entry.agent.lock().unwrap().report(agent, event))
+    }
+
+    #[cfg(test)]
     fn connect(
+        &self, id: u32, generation: u32, options: Options, size: Size,
+        files: SessionFiles, on_event: Channel<Event>,
+    ) -> Result<(), String> {
+        self.connect_managed(id, generation, options, size, files, on_event, None)
+    }
+
+    fn connect_managed(
         &self,
         id: u32,
         generation: u32,
@@ -320,6 +382,7 @@ impl State {
         size: Size,
         files: SessionFiles,
         on_event: Channel<Event>,
+        app: Option<tauri::AppHandle>,
     ) -> Result<(), String> {
         let options = options.validated()?;
         let size = size.validate()?;
@@ -340,16 +403,21 @@ impl State {
                     ready: ready.clone(),
                     actions,
                     stop,
+                    agent: Default::default(),
                 },
             );
         }
 
         let connections = self.0.clone();
+        if let Some(app) = &app {
+            app.state::<crate::feishu::State>().replaced(id, generation);
+            app.state::<crate::feishu::State>().opened(id, generation);
+        }
         tauri::async_runtime::spawn(async move {
             let error = tokio::select! {
                 biased;
                 _ = cancelled => None,
-                result = run_session(options, size, files, prompts.clone(), &ready, input) => result.err(),
+                result = run_session(options, size, files, prompts.clone(), &ready, input, app.clone(), id, generation) => result.err(),
             };
             {
                 let mut connections = connections.lock().unwrap();
@@ -361,6 +429,11 @@ impl State {
                 }
             }
             prompts.cancel();
+            if let Some(app) = &app {
+                if let Some(hub) = app.state::<crate::remote::RemoteState>().current() { hub.unshare(id, generation); }
+                app.state::<crate::feishu::State>().closed(id, generation);
+                app.state::<crate::agent_runtime::State>().retire(id, generation);
+            }
             let _ = prompts.send(Event::Closed { error });
         });
         Ok(())
@@ -459,13 +532,14 @@ pub fn ssh_connect(
     let profile = profile_id
         .map(|id| profiles::ProfileStore::for_window(&window, id))
         .transpose()?;
-    state.connect(
+    state.connect_managed(
         id,
         generation,
         options,
         size,
         SessionFiles { hosts, profile },
         on_event,
+        Some(window.app_handle().clone()),
     )
 }
 
@@ -506,9 +580,15 @@ pub fn ssh_write(
     id: u32,
     generation: u32,
     data: String,
+    protocol_reply: Option<bool>,
 ) -> Result<(), String> {
     check_window(&window)?;
-    state.send(id, generation, TerminalAction::Input(data))
+    if protocol_reply != Some(true) {
+        if let Some(hub) = window.state::<crate::remote::RemoteState>().current() {
+            return hub.with_unclaimed_input(id, generation, || state.write(id, generation, &data));
+        }
+    }
+    state.write(id, generation, &data)
 }
 
 #[tauri::command]
@@ -957,6 +1037,9 @@ async fn run_session(
     prompts: Arc<Prompts>,
     ready: &AtomicBool,
     mut input: mpsc::Receiver<TerminalAction>,
+    app: Option<tauri::AppHandle>,
+    id: u32,
+    generation: u32,
 ) -> Result<(), String> {
     let stream = network(
         "连接 SSH 主机",
@@ -990,6 +1073,7 @@ async fn run_session(
     };
     let mut client = result.map_err(|error| format!("SSH 握手失败：{}", error.0))?;
     let fingerprint = verified_fingerprint.lock().unwrap().take();
+    let environment = format!("ssh:{}@{}:{}", options.username, options.host, options.port);
     authenticate(
         &mut client,
         options,
@@ -997,6 +1081,37 @@ async fn run_session(
         files.profile.zip(fingerprint),
     )
     .await?;
+
+    let mut shell_command = None;
+    if let Some(app) = &app {
+        if crate::agent_runtime::shell::enabled(app) {
+            let attached = async {
+                let bridge = network("打开 Agent 数据通道", client.channel_open_session()).await?;
+                network("启动 Linux Agent 接入", bridge.exec(true, crate::agent_runtime::linux::ssh_command())).await?;
+                let (mut receive, send) = bridge.split();
+                let (outgoing, mut output) = mpsc::channel::<Vec<u8>>(128);
+                let (incoming, input) = mpsc::channel::<Vec<u8>>(128);
+                tauri::async_runtime::spawn(async move {
+                    while let Some(data) = output.recv().await { if send.data_bytes(data).await.is_err() { break; } }
+                    let _ = send.eof().await;
+                });
+                tauri::async_runtime::spawn(async move {
+                    while let Some(message) = receive.wait().await {
+                        match message {
+                            ChannelMsg::Data { data } => { if incoming.send(data.to_vec()).await.is_err() { break; } }
+                            ChannelMsg::Close | ChannelMsg::Eof | ChannelMsg::Failure => break,
+                            _ => {}
+                        }
+                    }
+                });
+                crate::agent_runtime::linux::attach(app, id, generation, environment, input, outgoing, None).await
+            }.await;
+            match attached {
+                Ok(arguments) => shell_command = Some(arguments.into_iter().map(|argument|format!("'{}'",argument.replace('\'',"'\\''"))).collect::<Vec<_>>().join(" ")),
+                Err(_) => { let _ = prompts.send(Event::Notice { message: "此 SSH 会话的 Agent 正文接入不可用；需要 Linux、Python 3.9+、bash 和额外 exec 通道，终端仍可使用。".into() }); }
+            }
+        }
+    }
 
     let mut channel = network("打开 SSH 通道", client.channel_open_session()).await?;
     network(
@@ -1013,7 +1128,8 @@ async fn run_session(
     )
     .await?;
     network("请求远端终端", await_channel_reply(&mut channel, &prompts)).await?;
-    network("启动远端 Shell", channel.request_shell(true)).await?;
+    if let Some(command) = shell_command { network("启动远端 Shell", channel.exec(true, format!("exec {command}"))).await?; }
+    else { network("启动远端 Shell", channel.request_shell(true)).await?; }
     network(
         "启动远端 Shell",
         await_channel_reply(&mut channel, &prompts),

@@ -48,3 +48,14 @@ Codex 可将 app=claude-code 改为 app=codex。每次只执行一行观察；�
 - Claude 的后台会话不会像前台交互会话一样向终端报告状态。
 - 旧版不支持 OSC 7501 的 Claude / Codex 需要更新 CLI；当前版本不再自动安装其状态 Hook。
 - 异常断线可能收不到退出消息；退出到 shell 提示符或重新启动标签可清理状态。
+
+## Agent 正文接入
+
+上述 OSC 状态接入与 Agent 正文采集是两条链路。正文通过应用自带的 Linux 会话包装采集，不由 `install.py` 安装状态 Hook 实现。
+
+- 更新应用后，在新建的 PowerShell / CMD 标签中通过 `wsl` 进入受控 bash，或重新建立 sTerm 内置 SSH 连接，然后启动 / 恢复 Claude 或 Codex。
+- Linux 需 Python 3.9+、bash；首批验证 Claude 2.1.322、Codex 0.173.0。SSH 另需允许额外 exec 通道。
+- 开启自动接入，以及远程访问或飞书实时进展。正文进入现有网页和飞书链路；网页首期只读，原始 SSH 终端仍可分享和接管。
+- 原生进程、配置和模型鉴权留在 Linux 环境。采集端在会话结束时清理自有资源，正文或通道故障不会自动重发用户任务。
+
+使用步骤和边界见 [Agent 模式](../docs/agent-mode.md#wsl--ssh-linux-正文)。

@@ -14,6 +14,7 @@ export interface AgentPermission { profile: string; label: string; description?:
 export interface AgentBlockDetails { errorType?: string | null; detailedExplanation?: string | null; steer?: { message?: string | null } | null; reviewTarget?: string | null }
 export interface AgentSession {
   protocolVersion: number;
+  readOnly?: boolean;
   runtimeId: string; sessionId: string; tabId: number; generation: number; agent: "claude" | "codex";
   title: string; cwd: string; model: string; models: string[]; policy: string; state: string;
   turnId: string; seq: number; settingsRevision: number; shared: boolean; allowControl: boolean; error: string | null;

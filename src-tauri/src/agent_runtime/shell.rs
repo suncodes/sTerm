@@ -57,8 +57,8 @@ fn failure(error:impl ToString)->(StatusCode,Json<Value>){(StatusCode::CONFLICT,
 fn authorized(app:&AppHandle,id:&str,headers:&HeaderMap,peer:SocketAddr)->Result<Binding,(StatusCode,Json<Value>)>{authorize(app,id,headers,peer).map_err(|status|(status,Json(json!({"message":"Shell 接入凭据已失效"}))))}
 
 #[derive(Default,Debug)]
-struct Options { resume:Option<String>,resume_picker:bool,cwd:String,settings:Value,tui:Vec<String> }
-fn codex_options(args:&[String],cwd:&str)->Option<Options>{
+pub(super) struct Options { pub resume:Option<String>,pub resume_picker:bool,pub cwd:String,pub settings:Value,pub tui:Vec<String> }
+pub(super) fn codex_options(args:&[String],cwd:&str)->Option<Options>{
     if args.first().is_some_and(|s|["exec","review","login","logout","mcp","mcp-server","app-server","app","completion","debug","apply","fork","cloud","features","help"].contains(&s.as_str())){return None}
     let mut result=Options{cwd:cwd.into(),settings:json!({}),..Default::default()};
     let mut index=0;
@@ -93,7 +93,7 @@ fn codex_options(args:&[String],cwd:&str)->Option<Options>{
     }
     Some(result)
 }
-fn interactive_claude(args:&[String])->bool{
+pub(super) fn interactive_claude(args:&[String])->bool{
     !args.iter().any(|a|["-p","--print","-h","--help","-v","--version","--bare","--safe-mode","--bg","--background","--remote-control"].contains(&a.as_str()))
         &&args.first().is_none_or(|a|!["auth","agents","attach","logs","stop","kill","rm","mcp","plugin","plugins","update","upgrade","install","doctor","setup-token","purge","gateway","import","respawn","ultrareview"].contains(&a.as_str()))
 }
@@ -154,6 +154,15 @@ async fn finish(AxumState(app):AxumState<AppHandle>,Path(id):Path<String>,Connec
     }
     Ok(Json(json!({"ok":true})))
 }
+async fn wsl(AxumState(app):AxumState<AppHandle>,Path(id):Path<String>,ConnectInfo(peer):ConnectInfo<SocketAddr>,headers:HeaderMap,Json(request):Json<super::linux::WslRequest>)->Reply{
+    let binding=authorized(&app,&id,&headers,peer)?;
+    super::linux::wsl(&app,binding.tab,binding.generation,request).await.map(Json).map_err(failure)
+}
+async fn linux_finish(AxumState(app):AxumState<AppHandle>,Path(id):Path<String>,ConnectInfo(peer):ConnectInfo<SocketAddr>,headers:HeaderMap)->Reply{
+    let binding=authorized(&app,&id,&headers,peer)?;
+    app.state::<State>().linux.retire(binding.tab,binding.generation);
+    Ok(Json(json!({"ok":true})))
+}
 impl ShellState{
     pub async fn bootstrap(&self,app:&AppHandle,tab:u32,generation:u32)->Result<Option<Bootstrap>,String>{
         let directory=crate::app_dirs::directory(app,"data")?.join("agent-runtime").join("shell");
@@ -165,7 +174,7 @@ impl ShellState{
             let listener=tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST,0)).await.map_err(|e|e.to_string())?;
             let address=format!("http://127.0.0.1:{}",listener.local_addr().map_err(|e|e.to_string())?.port());
             let shutdown=Arc::new(tokio::sync::Notify::new());let done=shutdown.clone();
-            let router=Router::new().route("/shell/{id}/launch",post(launch)).route("/shell/{id}/started",post(started)).route("/shell/{id}/finish",post(finish)).layer(DefaultBodyLimit::max(64*1024)).with_state(app.clone());
+            let router=Router::new().route("/shell/{id}/launch",post(launch)).route("/shell/{id}/wsl",post(wsl)).route("/shell/{id}/linux-finish",post(linux_finish)).route("/shell/{id}/started",post(started)).route("/shell/{id}/finish",post(finish)).layer(DefaultBodyLimit::max(64*1024)).with_state(app.clone());
             tokio::spawn(async move{let _=axum::serve(listener,router.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(async move{done.notified().await}).await;});
             *service=Some(Service{address,shutdown});
         }

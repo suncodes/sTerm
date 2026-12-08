@@ -359,6 +359,9 @@ async fn run_fixture(dir: &Path, identity: Option<PrivateKey>) {
     });
     let state = State::default();
     let mut events = connect(&state, port, &host_keys, identity_file);
+    assert!(state.has_generation(TAB,GENERATION));
+    assert!(!state.has_generation(TAB,GENERATION+1));
+    assert!(state.write(TAB,GENERATION,"before login").is_err());
 
     let event = next_event(&mut events).await;
     assert_eq!(event["prompt"]["type"], "hostKey");
@@ -421,6 +424,10 @@ async fn run_fixture(dir: &Path, identity: Option<PrivateKey>) {
 
     assert_eq!(next_event(&mut events).await["type"], "connected");
     check_output(next_event(&mut events).await, b"probe> ");
+    assert!(state.write(TAB,GENERATION+1,"stale input").is_err());
+    assert!(!state.report_agent_event(TAB,GENERATION,"codex",crate::agent_turn::AgentEvent::Prompt));
+    assert!(state.report_agent_event(TAB,GENERATION,"codex",crate::agent_turn::AgentEvent::Complete));
+    assert!(!state.report_agent_event(TAB,GENERATION,"codex",crate::agent_turn::AgentEvent::Complete));
     state
         .send(
             TAB,

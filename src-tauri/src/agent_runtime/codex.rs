@@ -225,6 +225,7 @@ impl Client {
 
     pub fn owned_elsewhere(&self, runtime: &str, thread: &str) -> bool {
         self.bindings.lock().unwrap().get(thread).is_some_and(|(owner,_)|owner!=runtime)
+            || self.hub.owned_in_environment(runtime,"codex",thread)
     }
 
     fn forget(&self, thread: &str) {

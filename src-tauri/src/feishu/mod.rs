@@ -244,6 +244,10 @@ impl State {
     }
 
     fn apply(&self, app: &AppHandle, config: Config) {
+        self.apply_with_api(app, config, None);
+    }
+
+    fn apply_with_api(&self, app: &AppHandle, config: Config, api: Option<Api>) {
         let (revision, previous) = {
             let mut inner = self.inner.lock().unwrap();
             inner.revision += 1;
@@ -263,7 +267,7 @@ impl State {
             self.set_connection(app, revision, false, Some(format!("待配置：{error}")));
             return;
         }
-        let api = match Api::new(config.clone()) {
+        let api = match api.map(Ok).unwrap_or_else(||Api::new(config.clone())) {
             Ok(api) => Arc::new(api),
             Err(error) => { self.set_connection(app, revision, false, Some(error)); return; }
         };
@@ -485,6 +489,7 @@ impl State {
     }
 
     async fn submit(&self, app: &AppHandle, revision: u64, key: SessionKey, text: String) -> Result<(), String> {
+        if app.state::<crate::ssh::State>().has_generation(key.id, key.generation) { return Err("SSH Agent 当前仅支持正文查看，请在原终端继续操作".into()); }
         let request = Uuid::new_v4();
         let input_revision = app.state::<AppState>().ptys.input_revision(key.id, key.generation)
             .map_err(|_| "原会话已失效")?;
@@ -508,6 +513,14 @@ impl State {
             }
         }
     }
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn debug_enable(app: &AppHandle, port: u16) {
+    let config = Config { enabled:true, app_id:"cli_sterm_fixture".into(), app_secret:"fixture-secret".into(),
+        chat_id:"oc_fixture".into(), stream_progress:true, ..Config::default() };
+    let api = Api::mock(config.clone(), std::net::SocketAddr::from(([127,0,0,1],port)));
+    app.state::<State>().apply_with_api(app,config,Some(api));
 }
 
 fn completed_card(title: &str, agent: &str, id: u32, at: SystemTime, link: Option<String>) -> Value {
@@ -615,7 +628,10 @@ pub fn feishu_agent_event(app: AppHandle, window: WebviewWindow, report: AgentRe
     let ptys = &app_state.ptys;
     let state = app.state::<State>();
     let key = SessionKey { id: report.id, generation: report.generation };
-    let completed = ptys.report_agent_event(report.id, report.generation, &report.agent, report.event);
+    let ssh = app.state::<crate::ssh::State>();
+    let completed = if ssh.has_generation(report.id, report.generation) {
+        ssh.report_agent_event(report.id, report.generation, &report.agent, report.event)
+    } else { ptys.report_agent_event(report.id, report.generation, &report.agent, report.event) };
     let title: String = report.title.chars().filter(|c| !c.is_control()).take(100).collect();
     let revision = state.progress_revision();
     let managed = revision.is_some() && matches!(report.event, AgentEvent::Prompt)

@@ -4,6 +4,19 @@ All notable changes to sTerm are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-07
+
+### Added
+
+- Share read-only Claude Code and Codex conversation content from managed WSL and Linux SSH sessions with the web Agent view and Feishu progress cards.
+- Share built-in SSH terminals with the remote web view, including permission-controlled input and terminal resizing.
+
+### Fixed
+
+- Keep Linux Agent identities and history synchronized across native session changes and resumes without mixing terminal sessions.
+- Preserve Feishu completion notifications when a Linux Agent progress card cannot be delivered.
+- Reclaim owned Linux Agent processes, backend servers, and session resources when their terminal or bridge closes.
+
 ## [0.3.1] - 2026-11-30
 
 ### Added

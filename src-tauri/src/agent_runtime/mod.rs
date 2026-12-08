@@ -6,6 +6,8 @@ pub(crate) mod hub;
 mod bridge;
 mod claude_history;
 mod history;
+pub(crate) mod linux;
+mod transport;
 pub(crate) mod shell;
 mod codex;
 mod codex_proxy;
@@ -23,6 +25,7 @@ use hub::SharedHub;
 pub struct State {
     pub hub: SharedHub,
     pub shell: shell::ShellState,
+    pub linux: linux::LinuxState,
     bridge: tokio::sync::Mutex<Option<bridge::Bridge>>,
     codex: tokio::sync::Mutex<Option<launcher::CodexServer>>,
 }
@@ -46,11 +49,13 @@ impl State {
 
     pub fn retire(&self, tab: u32, generation: u32) {
         self.shell.retire(tab,generation);
+        self.linux.retire(tab,generation);
         self.hub.retire(tab, generation);
     }
 
     pub fn stop(&self) {
         self.shell.stop();
+        self.linux.stop();
         if let Ok(mut server) = self.codex.try_lock() { *server = None; }
     }
 }

@@ -87,8 +87,8 @@ export class SshConnection {
     });
   }
 
-  write(id: number, generation: number, data: string): Promise<void> {
-    const operation = this.inputQueue.then(() => invoke<void>("ssh_write", { id, generation, data }));
+  write(id: number, generation: number, data: string, protocolReply = false): Promise<void> {
+    const operation = this.inputQueue.then(() => invoke<void>("ssh_write", { id, generation, data, protocolReply }));
     this.inputQueue = operation.catch(() => {});
     return operation;
   }

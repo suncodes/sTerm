@@ -317,6 +317,29 @@ test("an attached Agent terminal can share, accept remote control and release it
   await session.setRemoteShared(false,false);
   assert.ok(!session.isRemoteShared&&!session.isRemoteControllable);
 });
+test("SSH terminal sharing routes protocol replies and controlled resize to its SSH backend",async()=>{
+  const calls=[],sshCalls=[];
+  globalThis.remoteFixture={invoke:async(...args)=>{calls.push(args);}};
+  const session=Object.assign(Object.create(TerminalSession.prototype),{
+    id:8,generation:2,title:"SSH",cwd:null,alive:true,disposed:false,starting:false,
+    ssh:{write:async(...args)=>sshCalls.push(["write",...args]),resize:async(...args)=>sshCalls.push(["resize",...args])},
+    agentState:{agent:null,status:"none"},term:{cols:80,rows:24,textarea:{readOnly:false},resize:()=>{}},
+    remoteShared:false,remoteAllowControl:false,remoteSeq:0,remoteControlled:false,
+    permissionQueue:Promise.resolve(),remoteQueue:Promise.resolve(),
+    remoteBanner:{classList:{toggle:()=>{}}},cancelResize:()=>{},refit:()=>{},
+  });
+  await session.setRemoteShared(true,true);
+  assert.ok(session.isRemoteShared);assert.equal(calls[0][0],"remote_share");
+  session.applyRemoteControl({...session.remoteInfo(),controller:"phone"});
+  await session.applyRemoteSize(2,112,33);
+  await session.sendInput("status reply",true);
+  assert.deepEqual(sshCalls,[["resize",8,2,{cols:112,rows:33}],["write",8,2,"status reply",true]]);
+  assert.ok(!calls.some(([command])=>command==="pty_resize"||command==="pty_write"));
+  await session.applyRemoteSize(1,80,24);
+  assert.equal(sshCalls.length,2);
+  assert.equal(await session.allowsAgentInput(2),false);
+});
+
 test("controller applies inherited permissions to new and restarted sessions and preserves exceptions", async () => {
   const storage = new Map();
   globalThis.localStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) };
@@ -340,7 +363,7 @@ test("controller applies inherited permissions to new and restarted sessions and
   await controller.start(18765, false);
   assert.equal(inherited.isRemoteShared, true);
   assert.equal(inherited.isRemoteControllable, false);
-  assert.ok(!controller.sessions.includes(ssh));
+  assert.ok(controller.sessions.includes(ssh));
   await Promise.all([controller.sync(), controller.setDefaults({ share: false, input: false })]);
   assert.equal(inherited.isRemoteShared, false);
   await controller.setDefaults({ share: true, input: false });
@@ -368,8 +391,8 @@ test("controller applies inherited permissions to new and restarted sessions and
   assert.equal(created.isRemoteShared, true);
   await Promise.all([controller.setDefaults({ share: true, input: false }), controller.setDefaults({ share: true, input: true })]);
   assert.equal(inherited.isRemoteControllable, true);
-  assert.equal(ssh.isRemoteShared, false);
-  assert.equal(ssh.isRemoteControllable, false);
+  assert.equal(ssh.isRemoteShared, true);
+  assert.equal(ssh.isRemoteControllable, true);
   await controller.stop();
   assert.ok(tabs.sessions.every(item => !item.isRemoteShared));
   assert.deepEqual(new RemoteController(tabs).defaults, { share: true, input: true });
@@ -405,6 +428,11 @@ test("Agent and terminal share the same tabs and permission rules without exclud
   assert.ok(one.isRemoteShared&&two.isRemoteShared);
   assert.equal(controller.sharedCount,2,"one shared tab must not be counted twice across views");
   assert.ok(controller.agents.every(row=>row.shared&&!row.allowControl));
+  controller.agents[0].readOnly=true;
+  await controller.setDefaults({share:true,input:true});
+  assert.equal(controller.agents[0].allowControl,false);
+  assert.ok(one.isRemoteControllable);
+  controller.agents[0].readOnly=false;
   await controller.setPolicy(two,"readonly");
   await controller.setDefaults({share:true,input:true});
   assert.equal(controller.agents[0].allowControl,true);

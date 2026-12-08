@@ -40,7 +40,7 @@ const esc=(value:unknown):string=>String(value??"").replace(/[&<>"']/g,c=>({"&":
 const icon=(name:string):string=>'<svg class="icon" aria-hidden="true"><use href="#i-'+name+'"/></svg>';
 const active=():AgentSession|undefined=>snapshots.get(current);
 const busy=(row=active()):boolean=>["running","waiting","retrying"].includes(row?.state??"");
-function writable(row=active()):boolean{return Boolean(connected&&row?.allowControl&&!["offline","connecting","exited"].includes(row.state));}
+function writable(row=active()):boolean{return Boolean(connected&&row?.allowControl&&!row.readOnly&&!["offline","connecting","exited"].includes(row.state));}
 function policyLabel(row:AgentSession):string{
   const selected=row.permissions?.options?.find(p=>p.profile===row.permissions?.current?.profile&&p.approvalPolicy===row.permissions.current.approvalPolicy&&p.reviewer===row.permissions.current.reviewer);
   if(selected)return selected.label;
@@ -79,7 +79,7 @@ function syncControls():void{
   byId("composer-toggle").setAttribute("aria-expanded",String(!composerCollapsed));
   byId("composer-draft-hint").textContent=composerCollapsed&&draft.value?"草稿已保留":"";
   byId("composer-unavailable").hidden=available||row?.state==="blocked";
-  byId("composer-unavailable").textContent=!row?"在电脑终端使用 Agent 后，从会话列表选择":!connected?"草稿已保留，恢复连接后可继续发送":row.state==="exited"?"会话已结束，内容已保留":!row.allowControl?"当前为只读，电脑端可修改分享权限":row.state==="offline"?"Agent 已断开，等待电脑端恢复":row.state==="blocked"?"请查看安全阻断卡片中的可用操作":"正在连接 Agent…";
+  byId("composer-unavailable").textContent=!row?"在电脑终端使用 Agent 后，从会话列表选择":!connected?"草稿已保留，恢复连接后可继续发送":row.state==="exited"?"会话已结束，内容已保留":row.state==="offline"?"Agent 已断开，等待电脑端恢复":row.readOnly?"当前 Agent 仅支持查看，请在原终端操作":!row.allowControl?"当前为只读，电脑端可修改分享权限":row.state==="blocked"?"请查看安全阻断卡片中的可用操作":"正在连接 Agent…";
   byId("agent-input-hint").textContent=busy()?"由当前 Agent 安排执行":"电脑端与网页均可操作";
   draft.placeholder=busy()?"补充要求，追加到当前会话…":"继续这个会话…";
   const stop=byId<HTMLButtonElement>("agent-stop");

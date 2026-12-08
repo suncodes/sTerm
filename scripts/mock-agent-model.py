@@ -6,6 +6,7 @@ REQUESTS=[];HOLD=threading.Event();ATTEMPTS={}
 class Handler(BaseHTTPRequestHandler):
  def log_message(self,*args):pass
  def do_GET(self):
+  if self.path=="/shutdown":threading.Thread(target=self.server.shutdown,daemon=True).start()
   if self.path=="/hold/release":HOLD.set()
   if self.path=="/hold/reset":HOLD.clear()
   self.reply({"data":[]})

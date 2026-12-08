@@ -126,7 +126,7 @@ impl PtyManager {
                 let directory=bootstrap.script.parent().unwrap().join("cmd");
                 std::fs::create_dir_all(&directory).map_err(|e|e.to_string())?;
                 let pwsh=resolve_shell("pwsh");
-                for agent in ["claude","codex"]{
+                for agent in ["claude","codex","wsl"]{
                     let command=format!("@echo off\r\n\"{}\" -NoLogo -NoProfile -File \"{}\" {} %*\r\n",pwsh.program,bootstrap.script.display(),agent);
                     std::fs::write(directory.join(format!("{agent}.cmd")),command).map_err(|e|e.to_string())?;
                 }

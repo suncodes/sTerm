@@ -3,9 +3,9 @@ import test from "node:test";
 import { readFile } from "node:fs/promises";
 
 // 同一公开 Mod 脚本通过模拟 $ API 驱动，验证请求协议，不复制实现。
-async function modHarness(messages=[]) {
+async function modHarness(messages=[],config={}) {
   const source = await readFile("integrations/claude-mod/hooks/register.js","utf8");
-  const module = await import("data:text/javascript;base64,"+Buffer.from("const CONFIG={url:'http://bridge',};\n"+source+"\n//"+Math.random()).toString("base64"));
+  const module = await import("data:text/javascript;base64,"+Buffer.from("const CONFIG="+JSON.stringify({url:"http://bridge",...config})+";\n"+source+"\n//"+Math.random()).toString("base64"));
   const hooks=new Map(),events=[],batches=[],timers=[],waiting=[],commands=[];
   const $={
     session:{id:async()=>"session",model:async()=>"mock",messages:async()=>messages},
@@ -29,6 +29,17 @@ async function modHarness(messages=[]) {
   const flush=async()=>{for(const timer of timers)timer();await new Promise(resolve=>setImmediate(resolve));};
   return{$,events,batches,waiting,commands,hooks,invoke,flush};
 }
+
+test("Linux Claude restores history from its native API and leaves approvals in the terminal",async()=>{
+  const harness=await modHarness([{role:"assistant",content:[{type:"text",text:"Linux previous answer"}]}],{remoteHistory:true,readOnly:true});
+  await harness.invoke("classic.SessionStart",{session_id:"session",transcript_path:"/home/test-user/.claude/projects/work/session.jsonl"}).result;
+  await harness.flush();
+  assert(harness.events.some(event=>event.type==="items"&&event.items.some(item=>item.text==="Linux previous answer")));
+  let native=0;
+  await harness.invoke("classic.PermissionRequest",{tool_name:"Write",tool_input:{}},async()=>{native++;return{}}).result;
+  await harness.invoke("classic.Elicitation",{},async()=>{native++;return{}}).result;
+  assert.equal(native,2);assert.equal(harness.waiting.length,0);
+});
 
 test("Claude AskUserQuestion uses the full question as answer key and supports multiple selections",async()=>{
   const h=await modHarness();

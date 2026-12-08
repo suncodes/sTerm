@@ -112,7 +112,7 @@ async function history($, agentId = "") {
   historyBusy.add(agentId);
   const revision = sessionRevision;
   try {
-    if(transcripts.has(agentId)||!agentId&&transcriptPath) {
+    if(!CONFIG.remoteHistory&&(transcripts.has(agentId)||!agentId&&transcriptPath)) {
       emit(agentId?{type:"taskItems",agentId,items:timeline(agentId)}:{type:"items",items:timeline(agentId)});
       if(!agentId)needsSnapshot=false;return;
     }
@@ -405,6 +405,7 @@ export function register(on) {
     return next(event);
   });
   on("classic.PermissionRequest", async ($, event, next) => {
+    if (CONFIG.readOnly) return next(event);
     const [toolCallId, call] = sourceFor(event), id = "permission-" + (++sequence);
     if (call) call.assigned = true;
     // 原生 hook 自身提供待答身份；工具关联只用于提前确认另一端已完成。
@@ -417,6 +418,7 @@ export function register(on) {
     catch (error) { resolveRequest(id); emit({ type: "error", message: clipped(error) }); return next(event); }
   });
   on("classic.Elicitation", async ($, event, next) => {
+    if (CONFIG.readOnly) return next(event);
     const id = "elicitation-" + (++sequence), nativeId = event.elicitation_id;
     const interaction = { id, kind: event.mode === "url" ? "url" : event.requested_schema?.properties&&Object.keys(event.requested_schema.properties).length===0?"confirmation":"form", title: "工具需要补充信息", detail: event.message || "", agentId: event.agent_id || "",
       turnId: loopFor(event.agent_id)?.turnId || "", blocking: true, data: { url: event.url, schema: event.requested_schema, serverName: event.mcp_server_name } };

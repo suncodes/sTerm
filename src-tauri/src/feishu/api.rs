@@ -102,7 +102,7 @@ impl Api {
         Ok(Self { client, root, config, token: tokio::sync::Mutex::new(None) })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub(super) fn mock(config: Config, address: std::net::SocketAddr) -> Self {
         assert!(address.ip().is_loopback());
         Self::build(config, format!("http://{address}"), Client::builder().no_proxy()).unwrap()

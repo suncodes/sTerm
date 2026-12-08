@@ -47,7 +47,9 @@ impl RemoteHost for DesktopHost {
     }
 
     fn write(&self, id: u32, generation: u32, data: &str) -> Result<(), String> {
-        self.0.state::<crate::AppState>().ptys.write(id, generation, data)
+        let ssh = self.0.state::<crate::ssh::State>();
+        if ssh.has_generation(id, generation) { ssh.write(id, generation, data) }
+        else { self.0.state::<crate::AppState>().ptys.write(id, generation, data) }
     }
 
     fn control_changed(&self, session: &SharedSession) {

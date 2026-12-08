@@ -74,6 +74,7 @@ pub struct Session {
     pub model: String, pub models: Vec<String>, pub policy: String, pub state: String,
     pub turn_id: String, pub seq: u64, pub settings_revision: u64,
     pub shared: bool, pub allow_control: bool,
+    pub read_only: bool,
     pub capabilities: Capabilities,
     pub items: Vec<Item>, pub approvals: Vec<Approval>,
     pub interactions: Vec<Interaction>, pub tasks: Vec<AgentTask>,

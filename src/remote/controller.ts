@@ -39,7 +39,7 @@ export class RemoteController {
     await this.refresh();
   }
 
-  get sessions(): readonly TerminalSession[] { return this.tabs.sessions.filter(session => !session.isSsh); }
+  get sessions(): readonly TerminalSession[] { return this.tabs.sessions; }
   get sharedCount():number{
     const shared=new Set(this.sessions.filter(session=>session.isRemoteShared).map(session=>session.id+":"+session.remoteInfo().generation));
     for(const row of this.agents)if(row.shared)shared.add(row.tabId+":"+row.generation);
@@ -115,10 +115,11 @@ export class RemoteController {
         const session=this.tabs.byId(row.tabId);
         if(!session||session.remoteInfo().generation!==row.generation)continue;
         const permission=resolveRemotePermission(this.policy(session),this.defaults);
-        const key=JSON.stringify([row.generation,permission.share,permission.input]);
-        if(this.agentSynced.get(row.runtimeId)===key&&row.shared===permission.share&&row.allowControl===permission.input)continue;
-        await invoke("agent_runtime_share",{runtimeId:row.runtimeId,generation:row.generation,shared:permission.share,allowControl:permission.input});
-        row.shared=permission.share;row.allowControl=permission.input;this.agentSynced.set(row.runtimeId,key);
+        const input=permission.input&&!row.readOnly;
+        const key=JSON.stringify([row.generation,permission.share,input]);
+        if(this.agentSynced.get(row.runtimeId)===key&&row.shared===permission.share&&row.allowControl===input)continue;
+        await invoke("agent_runtime_share",{runtimeId:row.runtimeId,generation:row.generation,shared:permission.share,allowControl:input});
+        row.shared=permission.share;row.allowControl=input;this.agentSynced.set(row.runtimeId,key);
       }
       if (!this.status) continue;
       for (const session of this.sessions) {

@@ -386,7 +386,7 @@ export class TerminalSession {
   }
 
   private sendInput(data: string, protocolReply: boolean): Promise<void> {
-    if (this.ssh) return this.ssh.write(this.id, this.generation, data);
+    if (this.ssh) return this.ssh.write(this.id, this.generation, data, protocolReply);
     return invoke("pty_write", { id: this.id, generation: this.generation, data, protocolReply });
   }
 
@@ -605,7 +605,7 @@ export class TerminalSession {
   }
 
   private async updateRemoteSharing(enabled: boolean, allowControl: boolean, generation: number): Promise<void> {
-    if (this.isSsh || enabled && !this.alive) return;
+    if (enabled && !this.alive) return;
     const wasShared = this.remoteShared;
     const previousAllow = this.remoteAllowControl;
     const previousSeq = this.remoteSeq;
@@ -647,7 +647,8 @@ export class TerminalSession {
   async applyRemoteSize(generation: number, cols: number, rows: number): Promise<void> {
     if (this.disposed || generation !== this.generation || !this.remoteControlled) return;
     this.term.resize(cols, rows);
-    await invoke("pty_resize", { id: this.id, generation, cols, rows });
+    if (this.ssh) await this.ssh.resize(this.id, generation, { cols, rows });
+    else await invoke("pty_resize", { id: this.id, generation, cols, rows });
     this.ptySentCols = cols;
     this.ptySentRows = rows;
   }
