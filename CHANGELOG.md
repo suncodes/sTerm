@@ -4,6 +4,8 @@ All notable changes to sTerm are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.5] - 2026-12-08
+
 ### Changed
 
 - Enable permission-controlled WSL Agent web input, stop, approvals, questions, native settings and Agent termination while preserving the Shell.
@@ -13,7 +15,7 @@ All notable changes to sTerm are documented in this file.
 ### Fixed
 
 - Preserve Codex native conversation titles by creating new sessions in the TUI and syncing initial events without forcing a session name.
-- Use capability-based minimum CLI versions for Windows, WSL, and SSH Agent access instead of restricting access to tested versions.
+- Use capability-based minimum CLI versions for Windows and WSL Agent access instead of restricting access to tested versions.
 - Embed the Common Controls v6 manifest in Windows test executables so CI and release tests can start successfully.
 
 ## [0.3.4] - 2026-12-07
