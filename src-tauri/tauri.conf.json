@@ -5,7 +5,7 @@
   "version": "../package.json",
   "identifier": "io.github.suncodes.sterm",
   "build": {
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "npm run wsl-agent:check && npm run build",
     "frontendDist": "../dist"
   },
   "app": {
@@ -39,6 +39,7 @@
       "resources/conpty/conpty.dll": "conpty.dll",
       "resources/conpty/OpenConsole.exe": "OpenConsole.exe",
       "resources/conpty/LICENSE": "conpty-LICENSE.txt",
+      "resources/linux-agent/": "linux-agent/",
       "../integrations/install.py": "agent-integration/install.py",
       "../integrations/sterm-events.ts": "agent-integration/sterm-events.ts",
       "../integrations/README.md": "agent-integration/README.md",

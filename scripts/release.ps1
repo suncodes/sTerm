@@ -182,6 +182,7 @@ try {
     }
 
     Invoke-Checked "npm" @("run", "version:check")
+    Invoke-Checked "npm" @("run", "wsl-agent:check")
     Invoke-Checked "npm" @("test")
     Invoke-Checked "npm" @("run", "build")
     Invoke-Checked "cargo" @("test", "--manifest-path", "src-tauri/Cargo.toml")

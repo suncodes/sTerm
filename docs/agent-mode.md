@@ -40,15 +40,17 @@ Codex 的令牌摘要认证在 0.121.0 加入，`thread/items/list` 在 0.143.0 
 | 环境 | 当前接入要求 | 新环境常见失败点 |
 | --- | --- | --- |
 | Windows | PowerShell 7、Windows PowerShell 或 CMD；sTerm 可定位原生 Claude / Codex exe；CLI 登录或模型配置可用，应用数据目录与本机 loopback 通信可用 | 安装或 PATH 调整后旧 sTerm 进程仍继承旧环境、Shell 只有函数或别名但找不到原生 exe、PowerShell 执行策略或组织策略禁止包装脚本 |
-| WSL | 可用发行版，`wsl --exec` 能运行 Python 3.9+，具备 bash；Linux 原生 CLI 及自身依赖可用；用户运行时目录可写，Linux loopback 通信可用 | 最小发行版缺少 Python / bash、CLI 或 Node 只在 `.bashrc` / nvm / conda 初始化后可见、WSL 命令误命中 Windows CLI、自定义启动参数或嵌套 Shell 绕过包装 |
+| WSL | x64 或 ARM64 发行版，具备 bash；完整 sTerm 安装包中的原生辅助程序可执行；Linux 原生 CLI 及自身依赖可用；用户运行时目录可写且可执行，Linux loopback 通信可用 | 精简环境缺少 bash、资源文件缺失或损坏、目录禁止执行、用户终端本身无法找到 CLI / Node、自定义启动参数或嵌套 Shell 绕过包装 |
 
-Windows 接入当前从 sTerm 进程的环境查找原生程序；WSL 辅助进程从 `wsl --exec python3` 的环境启动，交互 bash 随后才加载 `.bashrc`。因此仅在交互终端中运行成功，不能保证辅助进程也能找到相同 CLI、Node 或配置。当前不是零配置兼容任意新环境；不应通过升级 Agent 或降低最低版本代替环境检查。
+Windows 接入当前从 sTerm 进程的环境查找原生程序。WSL 已改为随包提供的静态 Rust 辅助程序，无需安装 Python、Rust、GCC、nvm 或 conda；Agent 自身的依赖仍需满足。交互 bash 加载 `.bashrc` 后，启动包装从该终端解析 CLI，CLI 版本检查和 Codex 后端启动均使用该终端的 PATH、配置目录与环境。终端环境保留在 WSL 内，宿主只接收临时上下文标识；不会把整个环境发送到 Windows、网页或飞书。Windows npm 的 `.cmd` 伴随启动器会被排除，避免误接 Windows CLI。
 
-已验证的 Linux 环境为 Ubuntu 24.04 x86_64 / Python 3.12；更多发行版、架构及 nvm / conda 组合尚未全部验收。最低 CLI 版本只代表所需接口已经引入，新版本仍可能改变协议或行为。接入需启用自动接入，以及远程访问或飞书实时进展；网页另需分享权限。环境不满足时使用原生终端。
+同一 WSL 标签退出 Agent 后再次启动时重建本次后端，避免沿用旧 Node / 配置目录。辅助程序通过发行版架构选择资源并校验 SHA-256，在用户运行时目录创建本会话的启动包装，结束时清理。此改动解决 sTerm 自身的 Python 与辅助进程 PATH 差异，不代替 CLI 安装、登录或模型配置检查。
+
+已验证的 Linux 环境为 Ubuntu 24.04 x86_64，ARM64 产物已静态编译但尚未实机验收；Python 仅供测试脚本使用。最低 CLI 版本只代表所需接口已经引入，新版本仍可能改变协议或行为。接入需启用自动接入，以及远程访问或飞书实时进展；网页另需分享权限。环境不满足时显示失败原因并使用原生终端。
 
 ### WSL Linux 正文
 
-本轮新增 Linux 正文接入，已在 Ubuntu 24.04 x86_64、Python 3.12、Claude Code 2.1.322 与 Codex CLI 0.173.0 上隔离验证。Linux 启动包装要求 Python 3.9+ 与 bash，CLI 最低版本遵循上述规则；不满足接入条件时继续原生 CLI，并提示未接入原因。
+本轮 Linux 正文使用原生辅助程序，CLI 最低版本遵循上述规则；不满足接入条件时继续原生 CLI，并提示未接入原因。先前 Python 辅助程序的验证版本与结果保留在历史测试记录中。
 
 - WSL：更新应用后新建 PowerShell 或 CMD 标签，输入 `wsl`，或 `wsl -d Ubuntu-24.04 --cd /work/project`；进入受控 bash 后照常输入 `claude` / `codex`。应用不修改 Linux 的 Shell profile 或全局 PATH。旧版 WSL 的目录差异由 Linux Shell 内切换目录处理。
 - 开启自动接入，并启用远程访问或飞书实时进展后，通过上述包装启动 / 恢复的会话可以提供正文。网页查看还需允许分享，飞书另按通知设置判断。

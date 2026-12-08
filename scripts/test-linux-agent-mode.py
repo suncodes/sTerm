@@ -187,6 +187,7 @@ def main():
             "CLAUDE_CONFIG_DIR": linux_root + "/claude", "CLAUDE_CODE_TMPDIR": linux_root + "/temp", "ANTHROPIC_BASE_URL": endpoint,
             "ANTHROPIC_API_KEY": "sk-ant-sterm-isolated-placeholder", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_TELEMETRY": "1",
             "DISABLE_ERROR_REPORTING": "1", "DISABLE_AUTOUPDATER": "1", "NO_PROXY": "127.0.0.1,localhost", "PS1": "STERM_LINUX_READY> "}
+        linux_environment["PATH"] = subprocess.check_output(["wsl.exe", "--distribution", arguments.distribution, "--exec", "sh", "-c", 'printf "%s/.local/bin:%s" "$HOME" "$PATH"'], text=True).strip()
         environment.update({"STERM_DEV_DATA_DIR": str(root / "appdata"), "STERM_DEV_PROBE": "1", "STERM_DEV_CAPTURE_TERMINAL": "1",
             "STERM_DEV_LINUX_DIR": linux_root + "/linux", "STERM_DEV_LINUX_ENV": json.dumps(linux_environment),
             "WEBVIEW2_USER_DATA_FOLDER": str(root / "webview"), "APPDATA": str(root / "appdata"), "LOCALAPPDATA": str(root / "localappdata")})
@@ -199,6 +200,7 @@ def main():
         shutil.copy2(REPO / "src-tauri/target/agent-test/sterm.exe", binary)
         for filename in ("conpty.dll", "OpenConsole.exe"):
             shutil.copy2(REPO / "src-tauri/resources/conpty" / filename, root / filename)
+        shutil.copytree(REPO / "src-tauri/resources/linux-agent", root / "linux-agent")
         app = subprocess.Popen([str(binary)], cwd=REPO, env=environment, creationflags=CREATE_NO_WINDOW)
         wait_until(lambda: (root / "appdata/probe-ready").exists() or app.poll() is not None, 30)
         assert app.poll() is None, ("隔离应用启动失败", app.returncode)

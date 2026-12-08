@@ -15,6 +15,8 @@
   "homepage": "https://github.com/suncodes/sTerm#readme",
   "type": "module",
   "scripts": {
+    "wsl-agent:build": "node scripts/build-linux-agent.mjs",
+    "wsl-agent:check": "node scripts/build-linux-agent.mjs --check",
     "dev": "vite",
     "dev:remote": "npm run build && tauri dev --config src-tauri/tauri.remote-dev.conf.json",
     "prebuild": "npm run version:check",

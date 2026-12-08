@@ -44,7 +44,14 @@ function Invoke-sTermWsl {
         $request = @{args=$nativeArguments;cwd=$ExecutionContext.SessionState.Path.CurrentLocation.ToString()} | ConvertTo-Json -Compress
         $launch = Invoke-RestMethod -Uri ($env:STERM_SHELL_BRIDGE + "/wsl") -Method Post -Headers $requestHeaders -ContentType "application/json; charset=utf-8" -Body $request -TimeoutSec 45
         if (-not $launch.passthrough) { $nativeArguments = @($launch.args); $managed = $true }
-    } catch { Write-Host "sTerm：WSL Agent 正文接入未启用，继续原生 WSL。" -ForegroundColor DarkGray }
+    } catch {
+        $reason = "启动失败"
+        if ($_.ErrorDetails.Message) {
+            try { $reason = ($_.ErrorDetails.Message | ConvertFrom-Json).message } catch { $reason = "宿主响应无法读取" }
+        }
+        if ($reason.Length -gt 300) { $reason = $reason.Substring(0, 300) }
+        Write-Host "sTerm：WSL Agent 正文接入未启用（$reason），继续原生 WSL。" -ForegroundColor DarkGray
+    }
     try {
         & "$env:WINDIR/System32/wsl.exe" @nativeArguments
         $global:LASTEXITCODE = $LASTEXITCODE

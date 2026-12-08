@@ -2,6 +2,9 @@ node_modules/
 dist/
 src-tauri/target/
 src-tauri/gen/
+linux-agent/target/
+src-tauri/resources/linux-agent/sterm-linux-agent-*
+src-tauri/resources/linux-agent/manifest.json
 *.log
 .DS_Store
 .env

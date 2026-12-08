@@ -1,12 +1,11 @@
 use super::{codex::Client, protocol::{Batch, Event}, shell, transport::Connection, State};
-use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{collections::HashMap, process::Stdio, sync::{Arc, Mutex}};
+use sha2::{Digest, Sha256};
+use std::{collections::HashMap, path::PathBuf, process::Stdio, sync::{Arc, Mutex}};
 use tauri::{AppHandle, Manager};
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, sync::mpsc};
 
-const SOURCE: &str = include_str!("../../../integrations/linux-agent.py");
 const MOD: &str = include_str!("../../../integrations/claude-mod/hooks/register.js");
 
 #[derive(Default)]
@@ -40,7 +39,7 @@ async fn attach(app: &AppHandle, tab: u32, generation: u32, input: mpsc::Receive
         let environment: Value = if cfg!(debug_assertions) {
             std::env::var("STERM_DEV_LINUX_ENV").ok().and_then(|value|serde_json::from_str(&value).ok()).unwrap_or(Value::Null)
         } else { Value::Null };
-        connection.send(json!({"source":SOURCE,"cwd":cwd,"directory":directory,"environment":environment})).await?;
+        connection.send(json!({"cwd":cwd,"directory":directory,"environment":environment})).await?;
         let ready = connection.wait_ready().await?;
         let shell: Vec<String> = serde_json::from_value(ready["shell"].clone()).map_err(|_| "Linux 未返回启动入口")?;
         if shell.len() != 4 || shell[0] != "bash" || shell[1] != "--rcfile" || shell[3] != "-i" { return Err("无效的 Linux 启动入口".into()); }
@@ -73,8 +72,20 @@ fn wsl_arguments(args: &[String]) -> Option<(Vec<String>, Option<String>)> {
 pub(super) async fn wsl(app: &AppHandle, tab: u32, generation: u32, request: WslRequest) -> Result<Value, String> {
     let Some((options, cwd)) = wsl_arguments(&request.args) else { return Ok(json!({"passthrough":true})); };
     if !shell::enabled(app) { return Ok(json!({"passthrough":true})); }
+    let mut architecture = tokio::process::Command::new("wsl.exe");
+    architecture.args(&options).args(["--exec","uname","-m"]).current_dir(&request.cwd).creation_flags(0x0800_0000).kill_on_drop(true);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(15),architecture.output()).await.map_err(|_|"读取 WSL 架构超时")?.map_err(|error|error.to_string())?;
+    if !output.status.success() { return Err("无法读取 WSL 架构".into()); }
+    let target = match String::from_utf8_lossy(&output.stdout).trim() { "x86_64"=>"x86_64-unknown-linux-musl", "aarch64"|"arm64"=>"aarch64-unknown-linux-musl", _=>return Err("当前 WSL 架构尚不支持 Agent 接入".into()) };
+    let resource = helper(app,target)?;
+    let mut convert = tokio::process::Command::new("wsl.exe");
+    convert.args(&options).args(["--exec","wslpath","-a","-u"]).arg(&resource).current_dir(&request.cwd).creation_flags(0x0800_0000).kill_on_drop(true);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(10),convert.output()).await.map_err(|_|"转换 WSL 辅助程序路径超时")?.map_err(|error|error.to_string())?;
+    if !output.status.success() { return Err("无法定位 WSL 原生辅助程序".into()); }
+    let executable = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !executable.starts_with('/') || executable.contains(['\n','\r','\0']) { return Err("无效 WSL 辅助程序路径".into()); }
     let mut command = tokio::process::Command::new("wsl.exe");
-    command.args(&options).args(["--exec", "python3", "-u", "-c", &format!("import base64;exec(base64.b64decode('{}'))", STANDARD.encode(SOURCE))]);
+    command.args(&options).args(["--exec",&executable]);
     command.current_dir(&request.cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(0x0800_0000).kill_on_drop(true);
     let mut process = command.spawn().map_err(|error| format!("无法启动 WSL 接入：{error}"))?;
     let mut reader = process.stdout.take().ok_or("WSL 输出不可用")?;
@@ -98,6 +109,17 @@ pub(super) async fn wsl(app: &AppHandle, tab: u32, generation: u32, request: Wsl
     Ok(json!({"args":arguments}))
 }
 
+fn helper(app:&AppHandle,target:&str)->Result<PathBuf,String> {
+    let packaged=app.path().resource_dir().map_err(|error|error.to_string())?.join("linux-agent");
+    let directory=if cfg!(debug_assertions) && !packaged.join("manifest.json").is_file() {PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/linux-agent")}else{packaged};
+    let manifest:Value=serde_json::from_slice(&std::fs::read(directory.join("manifest.json")).map_err(|_|"缺少 WSL 原生辅助程序，请重新构建或安装完整版本")?).map_err(|_|"无效 WSL 辅助程序清单")?;
+    let file=format!("sterm-linux-agent-{target}");
+    if manifest["protocolVersion"]!=2 || manifest["artifacts"][target]["file"]!=file {return Err("WSL 辅助程序版本不匹配".into());}
+    let path=directory.join(file);let bytes=std::fs::read(&path).map_err(|_|"缺少对应 WSL 架构的原生辅助程序")?;
+    if manifest["artifacts"][target]["sha256"]!=format!("{:x}",Sha256::digest(&bytes)){return Err("WSL 原生辅助程序校验失败，请重新安装".into());}
+    Ok(path)
+}
+
 fn live(connection: &Connection) -> bool {
     connection.app.state::<crate::AppState>().ptys.has_generation(connection.tab, connection.generation)
 }
@@ -109,7 +131,8 @@ async fn launch(connection: &Arc<Connection>, body: &Value) -> Result<Value, Str
     let args: Vec<String> = serde_json::from_value(body["args"].clone()).map_err(|_| "无效的 Agent 参数")?;
     if !["claude", "codex"].contains(&agent) || args.len() > 100 || args.iter().any(|arg| arg.len() > 32768 || arg.contains('\0')) { return Err("无效的 Agent 参数".into()); }
     let cwd = body["cwd"].as_str().ok_or("缺少 Linux 工作目录")?;
-    let inspected = connection.call("inspect", json!({"agent":agent,"cwd":cwd})).await?;
+    let context=body["context"].as_str().ok_or("缺少 WSL 终端启动环境")?;
+    let inspected = connection.call("inspect", json!({"agent":agent,"cwd":cwd,"context":context})).await?;
     let program = inspected["program"].as_str().ok_or("Linux Agent 不可用")?;
     let app = &connection.app; let state = app.state::<State>();
     let needed = app.state::<crate::remote::RemoteState>().current().is_some() || app.state::<crate::feishu::State>().streams_progress();
@@ -119,7 +142,7 @@ async fn launch(connection: &Arc<Connection>, body: &Value) -> Result<Value, Str
     let Some(ref mut options) = options else { return Ok(json!({"passthrough":true,"program":program,"message":"当前参数未接入 Linux Agent 正文模式"})); };
     let version = inspected["version"].as_str().unwrap_or_default();
     if let Err(message) = super::compatibility::check(agent, version) { return Ok(json!({"passthrough":true,"program":program,"message":message})); }
-    let location = connection.call("inspect", json!({"agent":agent,"cwd":options.cwd,"baseCwd":cwd})).await?;
+    let location = connection.call("inspect", json!({"agent":agent,"cwd":options.cwd,"baseCwd":cwd,"context":context})).await?;
     let cwd = location["cwd"].as_str().ok_or("缺少 Linux 工作目录")?;
     let ready = connection.ready.lock().unwrap().clone().ok_or("Linux 接入未就绪")?;
     let environment = if connection.environment == "wsl" { format!("wsl:{}:{}", ready["distribution"].as_str().unwrap_or_default(), ready["user"]) } else { connection.environment.clone() };
@@ -138,7 +161,7 @@ async fn launch(connection: &Arc<Connection>, body: &Value) -> Result<Value, Str
             let mut current = connection.codex.lock().await;
             if current.is_none() {
                 let bearer = format!("{}{}",uuid::Uuid::new_v4().simple(),uuid::Uuid::new_v4().simple());
-                let backend = connection.call("codex", json!({"program":program,"cwd":cwd,"token":bearer})).await?;
+                let backend = connection.call("codex", json!({"program":program,"cwd":cwd,"token":bearer,"context":context,"runtimeId":runtime})).await?;
                 let port = backend["port"].as_u64().and_then(|port|u16::try_from(port).ok()).ok_or("Codex 端口未就绪")?;
                 let endpoint = connection.forward(port).await?;
                 let client = Client::connect(&endpoint, &bearer, state.hub.clone()).await?;
@@ -165,7 +188,7 @@ async fn launch(connection: &Arc<Connection>, body: &Value) -> Result<Value, Str
         if !live(connection) { return Err("原终端已关闭或替换".into()); }
         Ok(json!({"runtimeId":runtime,"program":program,"args":arguments,"env":env,"cwd":cwd}))
     }.await;
-    if result.is_err() { state.hub.remove(&runtime); }
+    if result.is_err() { state.hub.remove(&runtime); connection.retire_runtime(&runtime).await; }
     result
 }
 

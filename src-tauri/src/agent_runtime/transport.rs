@@ -85,7 +85,7 @@ impl Connection {
                 let notified = self.ready_notify.notified();
                 tokio::pin!(notified); notified.as_mut().enable();
                 if let Some(value) = self.ready.lock().unwrap().clone() { return Ok(value); }
-                if self.closed.load(Ordering::Relaxed) { return Err("Linux 辅助进程不可用，需要 Python 3.9+ 与 bash".into()); }
+                if self.closed.load(Ordering::Relaxed) { return Err("WSL 原生辅助进程不可用，请检查架构、执行权限与 bash".into()); }
                 notified.await;
             }
         };
@@ -108,7 +108,7 @@ impl Connection {
     async fn receive(self: &Arc<Self>, value: Value) -> Result<(), String> {
         match value["type"].as_str() {
             Some("ready") => {
-                if value["protocolVersion"] != 1 { return Err("不支持的 Linux 接入协议".into()); }
+                if value["protocolVersion"] != 2 { return Err("不支持的 Linux 接入协议".into()); }
                 *self.ready.lock().unwrap() = Some(value);
                 self.ready_notify.notify_waiters();
             }
@@ -213,6 +213,7 @@ impl Connection {
     pub async fn retire_runtime(&self, runtime: &str) {
         self.listeners.lock().unwrap().remove(runtime);
         let _ = self.call("retire",json!({"runtimeId":runtime})).await;
+        self.codex.lock().await.take();
         self.runtimes.lock().unwrap().retain(|owned|owned != runtime);
     }
 
