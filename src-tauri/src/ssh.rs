@@ -26,8 +26,10 @@ use tokio::{
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(20);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(180);
 
+mod automation;
 mod mfa;
 pub(crate) mod profiles;
+pub(crate) mod settings;
 #[cfg(test)]
 mod tests;
 mod totp;
@@ -61,7 +63,7 @@ pub(crate) async fn debug_connect(app: &tauri::AppHandle, tab: u32, port: u16, f
         Ok(())
     });
     app.state::<State>().connect_managed(tab,2,Options{host:"127.0.0.1".into(),port,username:"probe".into(),identity_file:None},
-        Size{cols:130,rows:38},SessionFiles{hosts,profile:None},on_event,Some(app.clone()))?;
+        Size{cols:130,rows:38},SessionFiles{hosts,profile:None,auto_otp:false},on_event,Some(app.clone()))?;
     for _ in 0..300 {
         if app.state::<State>().0.lock().unwrap().get(&tab).is_some_and(|entry|entry.ready.load(Ordering::Relaxed)) { return Ok(()); }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -142,6 +144,7 @@ pub enum Event {
     Output { data: String },
     Closed { error: Option<String> },
     Notice { message: String },
+    Progress { message: String },
 }
 
 #[derive(Serialize)]
@@ -532,12 +535,21 @@ pub fn ssh_connect(
     let profile = profile_id
         .map(|id| profiles::ProfileStore::for_window(&window, id))
         .transpose()?;
+    let auto_otp = match settings::load(&settings::path(&window)?) {
+        Ok(settings) => settings.auto_otp,
+        Err(_) => {
+            on_event.send(Event::Notice {
+                message: "无法读取 SSH 自动化设置，本次连接使用手动 OTP 验证。".into(),
+            }).map_err(|_| "SSH 标签已关闭")?;
+            false
+        }
+    };
     state.connect_managed(
         id,
         generation,
         options,
         size,
-        SessionFiles { hosts, profile },
+        SessionFiles { hosts, profile, auto_otp },
         on_event,
         Some(window.app_handle().clone()),
     )
@@ -620,6 +632,7 @@ type HostKeys = BTreeMap<String, String>;
 struct SessionFiles {
     hosts: PathBuf,
     profile: Option<profiles::ProfileStore>,
+    auto_otp: bool,
 }
 
 struct HostVerifier {
@@ -722,6 +735,7 @@ async fn keyboard_interactive(
     options: &Options,
     prompts: &Prompts,
     profile: Option<&(profiles::ProfileStore, String)>,
+    auto_otp: &mut automation::AutoOtp,
 ) -> Result<AuthResult, String> {
     let mut reply = network(
         "SSH 交互认证",
@@ -736,6 +750,18 @@ async fn keyboard_interactive(
                 remaining_methods,
                 partial_success,
             } => {
+                if !partial_success && matches!(auto_otp, automation::AutoOtp::Selected | automation::AutoOtp::Submitted) {
+                    auto_otp.stop(prompts, "OTP 自动验证未通过，已停止自动化；请手动完成验证。")?;
+                    if remaining_methods.contains(&MethodKind::KeyboardInteractive) {
+                        // 服务端允许再试时只重开一次手动认证，不重发自动验证码。
+                        otp_selected = false;
+                        reply = network(
+                            "SSH 交互认证",
+                            client.authenticate_keyboard_interactive_start(&options.username, None),
+                        ).await?;
+                        continue;
+                    }
+                }
                 return Ok(AuthResult::Failure {
                     remaining_methods,
                     partial_success,
@@ -754,12 +780,16 @@ async fn keyboard_interactive(
                         options,
                         profile,
                         &mut otp_selected,
+                        auto_otp,
                         name,
                         instructions,
                         fields,
                     )
                     .await?
                 };
+                if prompts.cancelled.load(Ordering::Relaxed) {
+                    return Err("SSH 登录已取消".into());
+                }
                 reply = network(
                     "SSH 交互认证",
                     client.authenticate_keyboard_interactive_respond(answers),
@@ -775,18 +805,39 @@ async fn interactive_answers(
     options: &Options,
     profile: Option<&(profiles::ProfileStore, String)>,
     otp_selected: &mut bool,
+    auto_otp: &mut automation::AutoOtp,
     title: String,
     instructions: String,
     fields: Vec<KeyboardPrompt>,
 ) -> Result<Vec<String>, String> {
+    use automation::AutoOtp;
+    if *auto_otp == AutoOtp::Submitted {
+        auto_otp.stop(prompts, "服务器再次请求验证，已停止 OTP 自动化；请手动处理。")?;
+    }
     let previous_otp = std::mem::take(otp_selected);
     if let [field] = fields.as_slice() {
         if let Some(choices) = mfa::choices(&title, &instructions, &field.prompt) {
             // 保留服务器给出的提交值，并仅为本轮选中的 OTP 启用 TOTP。
-            let otp = choices
-                .iter()
-                .find(|choice| choice.label.eq_ignore_ascii_case("OTP"))
-                .map(|choice| choice.value.clone());
+            let otp = {
+                let mut matches = choices.iter().filter(|choice| choice.label.eq_ignore_ascii_case("OTP"));
+                let first = matches.next();
+                first.filter(|_| matches.next().is_none()).map(|choice| choice.value.clone())
+            };
+            if *auto_otp == AutoOtp::Ready {
+                if let Some(value) = &otp {
+                    if matches!(automation::saved_code(profile, options).await, Ok(Some(_))) {
+                        prompts.send(Event::Progress { message: "已选择 OTP，正在自动验证…".into() })?;
+                        *auto_otp = AutoOtp::Selected;
+                        *otp_selected = true;
+                        return Ok(vec![value.clone()]);
+                    }
+                    auto_otp.stop(prompts, "当前连接没有可用的已绑定 TOTP，请手动选择验证方式。")?;
+                } else {
+                    auto_otp.stop(prompts, "无法确定唯一的 OTP 选项，请手动选择验证方式。")?;
+                }
+            } else if *auto_otp == AutoOtp::Selected {
+                auto_otp.stop(prompts, "服务器再次要求选择验证方式，已停止 OTP 自动化；请手动处理。")?;
+            }
             let answers = prompts
                 .ask(Prompt::Choice {
                     instructions,
@@ -799,6 +850,21 @@ async fn interactive_answers(
         }
         if mfa::is_otp(&title, &instructions, &field.prompt) {
             *otp_selected = previous_otp;
+            if *auto_otp == AutoOtp::Selected && previous_otp {
+                prompts.send(Event::Progress { message: "正在生成并提交 OTP 验证码…".into() })?;
+                match automation::fresh_code(profile, options).await {
+                    Ok(Some(code)) => {
+                        if prompts.cancelled.load(Ordering::Relaxed) {
+                            return Err("SSH 登录已取消".into());
+                        }
+                        *auto_otp = AutoOtp::Submitted;
+                        return Ok(vec![code.value]);
+                    }
+                    _ => auto_otp.stop(prompts, "无法取得有效的 TOTP 验证码，请手动完成验证。")?,
+                }
+            } else {
+                auto_otp.stop(prompts, "无法确认 OTP 验证方式，请手动完成验证。")?;
+            }
             let mut access = None;
             let mut has_totp = false;
             if let Some((store, fingerprint)) = profile.filter(|_| previous_otp).cloned() {
@@ -831,6 +897,7 @@ async fn interactive_answers(
             return Ok(reply.answers);
         }
     }
+    auto_otp.stop(prompts, "当前验证步骤不支持 OTP 自动化，请手动完成验证。")?;
     let reply = prompts
         .ask(Prompt::Credentials {
             title: if title.is_empty() {
@@ -856,7 +923,9 @@ async fn authenticate(
     options: Options,
     prompts: &Prompts,
     profile: Option<(profiles::ProfileStore, String)>,
+    auto_otp: bool,
 ) -> Result<(), String> {
+    let mut auto_otp = automation::AutoOtp::new(auto_otp);
     let user = options.username.as_str();
     let mut result = network("查询 SSH 认证方式", client.authenticate_none(user)).await?;
     let mut attempted = Vec::new();
@@ -910,7 +979,7 @@ async fn authenticate(
                 network("SSH 公钥认证", client.authenticate_publickey(user, key)).await?
             }
             MethodKind::KeyboardInteractive => {
-                keyboard_interactive(client, &options, prompts, profile.as_ref()).await?
+                keyboard_interactive(client, &options, prompts, profile.as_ref(), &mut auto_otp).await?
             }
             MethodKind::Password => {
                 authenticate_password(client, &options, prompts, password_profile.take()).await?
@@ -1075,6 +1144,7 @@ async fn run_session(
         options,
         &prompts,
         files.profile.zip(fingerprint),
+        files.auto_otp,
     )
     .await?;
 

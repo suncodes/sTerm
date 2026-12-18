@@ -597,6 +597,8 @@ pub fn run() {
             ssh::profiles::ssh_profile_remove,
             ssh::profiles::ssh_profile_forget_password,
             ssh::profiles::ssh_profile_forget_totp,
+            ssh::settings::ssh_settings_get,
+            ssh::settings::ssh_settings_set_auto_otp,
             ssh::ssh_validate_options,
             ssh::ssh_connect,
             ssh::ssh_respond,

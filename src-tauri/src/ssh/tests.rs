@@ -17,12 +17,26 @@ const PASSWORD: &str = "local test password";
 const KEY_PASSPHRASE: &str = "local key passphrase";
 const MFA_SEED: &str = "otpauth://totp/fixture?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&period=300";
 
+#[derive(Clone, Copy)]
+enum MfaScenario {
+    Normal,
+    Renumbered,
+    Ambiguous,
+    UnknownCode,
+    RepeatMenu,
+    RepeatOtp,
+    RejectOnce,
+    RejectClosed,
+    CancelBeforeCode,
+}
+
 struct TestServer {
     user_key: Option<PublicKey>,
     authenticated_key: bool,
     round: u8,
     mfa: bool,
     otp_value: Option<String>,
+    mfa_scenario: MfaScenario,
 }
 
 fn fixture_key(seed: u8) -> PrivateKey {
@@ -75,21 +89,27 @@ impl server::Handler for TestServer {
     ) -> Result<Auth, Self::Error> {
         if self.mfa {
             let answers: Vec<_> = response.into_iter().flatten().collect();
+            let menu = match self.mfa_scenario {
+                MfaScenario::Renumbered => "\n2. OTP_RADIUS\n7. OTP\n9. SMS\nOption> ",
+                MfaScenario::Ambiguous => "\n1. OTP\n2. OTP\n3. SMS\nOption> ",
+                _ => "\n1. OTP\n2. OTP_RADIUS\n3. SMS\nOption> ",
+            };
             let (instructions, field) = match self.round {
-                0 => (
-                    "Please Select MFA Option",
-                    "\n1. OTP\n2. OTP_RADIUS\n3. SMS\nOption> ",
-                ),
+                0 => ("Please Select MFA Option", menu),
                 1 => {
                     self.otp_value = Some(String::from_utf8(answers[0].as_ref().to_vec()).unwrap());
-                    if self.otp_value.as_deref() == Some("3") {
+                    if matches!(self.mfa_scenario, MfaScenario::UnknownCode) {
+                        ("Additional verification required", "Unknown verification: ")
+                    } else if self.otp_value.as_deref() == Some("3") {
                         ("Please Enter MFA Code.", "[SMS Code]: ")
                     } else {
                         ("Please Enter MFA Code.", "[OTP Code]: ")
                     }
                 }
                 _ => {
-                    assert_eq!(self.otp_value.as_deref(), Some("1"));
+                    assert!(!matches!(self.mfa_scenario, MfaScenario::CancelBeforeCode), "取消后不得提交 OTP");
+                    let selection = if matches!(self.mfa_scenario, MfaScenario::Renumbered) { "7" } else { "1" };
+                    assert_eq!(self.otp_value.as_deref(), Some(selection));
                     let received = std::str::from_utf8(answers[0].as_ref()).unwrap();
                     let seed = totp::Totp::parse(MFA_SEED).unwrap();
                     let seconds = std::time::SystemTime::now()
@@ -101,7 +121,34 @@ impl server::Handler for TestServer {
                         .unwrap()
                         .value
                         == received));
-                    return Ok(Auth::Accept);
+                    match self.mfa_scenario {
+                        MfaScenario::RepeatMenu => {
+                            self.round = 1;
+                            self.mfa_scenario = MfaScenario::Normal;
+                            return Ok(Auth::Partial {
+                                name: "MFA".into(), instructions: "Please Select MFA Option".into(),
+                                prompts: vec![(menu.into(), true)].into(),
+                            });
+                        }
+                        MfaScenario::RepeatOtp => {
+                            self.mfa_scenario = MfaScenario::Normal;
+                            return Ok(Auth::Partial {
+                                name: "MFA".into(), instructions: "Please Enter MFA Code.".into(),
+                                prompts: vec![("[OTP Code]: ".into(), false)].into(),
+                            });
+                        }
+                        MfaScenario::RejectOnce | MfaScenario::RejectClosed => {
+                            let methods = if matches!(self.mfa_scenario, MfaScenario::RejectOnce) {
+                                vec![MethodKind::KeyboardInteractive]
+                            } else { vec![] };
+                            self.mfa_scenario = MfaScenario::Normal;
+                            self.round = 0;
+                            return Ok(Auth::Reject {
+                                proceed_with_methods: Some(methods.as_slice().into()), partial_success: false,
+                            });
+                        }
+                        _ => return Ok(Auth::Accept),
+                    }
                 }
             };
             self.round += 1;
@@ -243,6 +290,16 @@ fn start_fixture(
     user_key: Option<PublicKey>,
     mfa: bool,
 ) -> TestConnection {
+    start_fixture_scenario(listener, host_key, user_key, mfa, MfaScenario::Normal)
+}
+
+fn start_fixture_scenario(
+    listener: Arc<TcpListener>,
+    host_key: PrivateKey,
+    user_key: Option<PublicKey>,
+    mfa: bool,
+    mfa_scenario: MfaScenario,
+) -> TestConnection {
     let methods = if user_key.is_some() {
         MethodKind::PublicKey
     } else {
@@ -265,6 +322,7 @@ fn start_fixture(
                 round: 0,
                 mfa,
                 otp_value: None,
+                mfa_scenario,
             },
         )
         .await
@@ -289,9 +347,34 @@ fn connect_with_profile(
     identity_file: Option<PathBuf>,
     profile: Option<profiles::ProfileStore>,
 ) -> mpsc::UnboundedReceiver<Value> {
+    connect_with_automation(state, port, host_keys, identity_file, profile, false)
+}
+
+fn connect_with_automation(
+    state: &State,
+    port: u16,
+    host_keys: &Path,
+    identity_file: Option<PathBuf>,
+    profile: Option<profiles::ProfileStore>,
+    auto_otp: bool,
+) -> mpsc::UnboundedReceiver<Value> {
+    connect_observing(state, port, host_keys, identity_file, profile, auto_otp, |_| {})
+}
+
+fn connect_observing(
+    state: &State,
+    port: u16,
+    host_keys: &Path,
+    identity_file: Option<PathBuf>,
+    profile: Option<profiles::ProfileStore>,
+    auto_otp: bool,
+    observe: impl Fn(&Value) + Send + Sync + 'static,
+) -> mpsc::UnboundedReceiver<Value> {
     let (tx, events) = mpsc::unbounded_channel();
     let channel = Channel::new(move |body| {
-        let _ = tx.send(body.deserialize().unwrap());
+        let event = body.deserialize().unwrap();
+        observe(&event);
+        let _ = tx.send(event);
         Ok(())
     });
     let options = Options {
@@ -309,12 +392,16 @@ fn connect_with_profile(
             SessionFiles {
                 hosts: host_keys.to_owned(),
                 profile,
+                auto_otp,
             },
             channel,
         )
         .unwrap();
     events
 }
+
+#[path = "automation_tests.rs"]
+mod automation_tests;
 
 fn respond(state: &State, event: &Value, answers: Vec<String>) {
     state

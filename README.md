@@ -70,6 +70,8 @@ npm run tauri build
 
 飞书入口为「设置 → 通知」，配置步骤见 [飞书通知与续问](docs/feishu-notifications.md)。
 
+已保存的 SSH 连接绑定 TOTP 后，可在「设置 → SSH」勾选「自动完成 OTP 验证」，自动选择 OTP 并提交验证码。默认关闭，保存后用于新连接；遇到验证失败或未知提示时转为手动处理。使用条件与验证范围见 [SSH 验证说明](docs/ssh-validation-plan.md#otp-自动化2026-12-17)。
+
 ## 发布新版本
 
 package.json 是唯一需要人工指定版本号的来源。不要分别修改 Cargo、Tauri 或 lock 文件；使用下列命令会同步所有派生元数据，并在最后执行一致性校验：

@@ -29,6 +29,7 @@ type SshEvent =
   | { type: "connected" }
   | { type: "output"; data: string }
   | { type: "closed"; error: string | null }
+  | { type: "progress"; message: string }
   | { type: "notice"; message: string };
 
 export type SshRespond = (answers: string[], remember?: boolean) => Promise<void>;
@@ -43,6 +44,7 @@ interface ConnectionCallbacks {
   output: (data: Uint8Array) => void;
   closed: (error: string | null) => void;
   notice: (message: string) => void;
+  progress: (message: string) => void;
 }
 
 export class SshConnection {
@@ -78,6 +80,9 @@ export class SshConnection {
             break;
           case "notice":
             callbacks.notice(event.message);
+            break;
+          case "progress":
+            callbacks.progress(event.message);
             break;
         }
       });

@@ -14,6 +14,7 @@ import type { OverlaySnapshot } from "../overlay/types";
 import type { RemoteController } from "../remote/controller";
 import { renderRemoteSettings } from "../remote/settings";
 import { renderFeishuSettings } from "../notifications/settings";
+import { renderSshSettings } from "../ssh/settings";
 
 const KEY_TAB = "sterm-font-tab";
 const KEY_SIDEBAR = "sterm-font-sidebar";
@@ -551,6 +552,11 @@ export function openSettings(cb: SettingsCallbacks): void {
   const pages: { id: string; label: string; render: () => HTMLElement }[] = [
     { id: "appearance", label: "外观", render: renderAppearance },
     { id: "overlay", label: "悬浮窗", render: renderOverlay },
+    { id: "ssh", label: "SSH", render: () => {
+      const ssh = renderSshSettings();
+      disposePage = ssh.dispose;
+      return ssh.page;
+    } },
     { id: "remote", label: "远程访问", render: () => {
       const remote = renderRemoteSettings(cb.remote);
       disposePage = remote.dispose;

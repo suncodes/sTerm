@@ -320,6 +320,12 @@ export class TerminalSession {
           },
           output: data => this.handleOutput(generation, data),
           closed: error => this.handleExit(generation, error),
+          progress: message => {
+            if (this.disposed || generation !== this.generation) return;
+            this.sshPromptAbort?.abort();
+            this.sshPromptAbort = undefined;
+            renderSshProgress(login, message, () => this.opts.onCloseTab?.());
+          },
           notice: message => {
             if (!this.disposed && generation === this.generation) showToast(message);
           },

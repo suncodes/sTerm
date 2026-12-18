@@ -4,6 +4,12 @@ All notable changes to sTerm are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.6] - 2026-12-18
+
+### Added
+
+- Add opt-in SSH OTP automation in Settings to select the bound TOTP method and submit a fresh code, with manual fallback on repeated challenges or failures.
+
 ## [0.3.5] - 2026-12-08
 
 ### Changed
