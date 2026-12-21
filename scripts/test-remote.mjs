@@ -265,7 +265,7 @@ test("remote status follows the selected tab immediately while sharing synchroni
     if(command==="agent_runtime_list")return new Promise(()=>{});
     if(command==="agent_runtime_share")await new Promise(resolve=>{completeSharing=resolve;});
   }};
-  const session=(id,title)=>({id,title,generation:1,isRunning:true,isRemoteShared:true,isRemoteControllable:false,isRemotePaused:false,
+  const session=(id,title)=>({id,title,generation:1,isRunning:true,isRemoteShared:true,isRemoteControllable:false,isRemoteSyncing:false,
     remoteInfo(){return{id:this.id,generation:this.generation,title:this.title};},setAgentRuntime(value){this.isAgentMode=Boolean(value);},
     async setRemoteShared(value,input){this.isRemoteShared=value;this.isRemoteControllable=value&&input;}});
   const agent=session(1,"Agent workspace"),shell=session(2,"普通终端");
@@ -296,7 +296,7 @@ test("an attached Agent terminal can share, accept remote control and release it
     id:7,generation:2,title:"Codex terminal",cwd:"D:/workspace",alive:true,disposed:false,starting:false,
     agentState:{agent:"codex",status:"idle"},term:{cols:100,rows:30,textarea:{readOnly:false}},
     remoteShared:false,remoteAllowControl:false,remoteSeq:0,remoteControlled:false,
-    permissionQueue:Promise.resolve(),remoteQueue:Promise.resolve(),
+    permissionQueue:Promise.resolve(),remoteFrames:[],remoteRequests:[],
     remoteBanner:{classList:{toggle:(name,value)=>visibility.push([name,value])}},cancelResize:()=>{},refit:()=>{},
   });
   session.setAgentRuntime("runtime");
@@ -325,7 +325,7 @@ test("SSH terminal sharing routes protocol replies and controlled resize to its 
     ssh:{write:async(...args)=>sshCalls.push(["write",...args]),resize:async(...args)=>sshCalls.push(["resize",...args])},
     agentState:{agent:null,status:"none"},term:{cols:80,rows:24,textarea:{readOnly:false},resize:()=>{}},
     remoteShared:false,remoteAllowControl:false,remoteSeq:0,remoteControlled:false,
-    permissionQueue:Promise.resolve(),remoteQueue:Promise.resolve(),
+    permissionQueue:Promise.resolve(),remoteFrames:[],remoteRequests:[],
     remoteBanner:{classList:{toggle:()=>{}}},cancelResize:()=>{},refit:()=>{},
   });
   await session.setRemoteShared(true,true);
@@ -340,6 +340,115 @@ test("SSH terminal sharing routes protocol replies and controlled resize to its 
   assert.equal(await session.allowsAgentInput(2),false);
 });
 
+function sharedTerminal(context, invoke) {
+  const previousFixture = globalThis.remoteFixture;
+  globalThis.remoteFixture = { invoke };
+  const term = new Terminal({ cols: 80, rows: 24, allowProposedApi: true });
+  const serializeAddon = new SerializeAddon();
+  term.loadAddon(serializeAddon);
+  context.after(() => { term.dispose(); globalThis.remoteFixture = previousFixture; });
+  return Object.assign(Object.create(TerminalSession.prototype), {
+    id: 7, generation: 2, title: "Recovery fixture", term, serializeAddon, alive: true,
+    queuedOutputGeneration: 2, outputGeneration: 2, flushTimer: null, outQueue: [],
+    pendingSequence: new PendingTerminalSequence(), agentState: {}, permissionQueue: Promise.resolve(),
+    remoteShared: true, remoteAllowControl: true, remoteSeq: 0, remoteFrames: [], remotePendingUnits: 0, remoteRequests: [],
+  });
+}
+
+test("output backlog resynchronizes an idle terminal and keeps increments ordered around the snapshot", async context => {
+  const calls = [];
+  let releasePublish, releaseSnapshot;
+  const session = sharedTerminal(context, async (command, args) => {
+    calls.push({ command, ...args });
+    if (command === "remote_publish" && args.seq === 1) await new Promise(resolve => { releasePublish = resolve; });
+    if (command === "remote_snapshot" && args.request === undefined) await new Promise(resolve => { releaseSnapshot = resolve; });
+  });
+  session.writeOutput("first\r\n");
+  await write(session.term, "");
+  assert.equal(typeof releasePublish, "function");
+  session.writeOutput(("scroll output " + "x".repeat(62) + "\r\n").repeat(14000) + "last before recovery\r\n");
+  await write(session.term, "");
+  assert.equal(session.isRemoteShared, true);
+  assert.equal(session.isRemoteSyncing, true);
+  assert.equal(session.remotePendingUnits, 0);
+  assert.deepEqual(calls.map(call => call.command), ["remote_publish"]);
+
+  releasePublish();
+  await new Promise(resolve => setImmediate(resolve));
+  await write(session.term, "");
+  assert.equal(typeof releaseSnapshot, "function");
+  assert.equal(calls[1].cause, "outputBacklog");
+  assert.ok(calls[1].pendingUnits > 1024 * 1024);
+  assert.match(calls[2].data, /last before recovery/);
+  assert.equal(calls[2].seq, 2);
+  assert.equal(session.isRemoteSyncing, true);
+
+  session.writeOutput("after snapshot\r\n");
+  await write(session.term, "");
+  assert.equal(calls.length, 3);
+  releaseSnapshot();
+  await session.remoteWork;
+  assert.equal(session.isRemoteSyncing, false);
+  assert.equal(session.isRemoteControllable, true);
+  assert.equal(calls[3].seq, 3);
+  assert.equal(calls[3].data, "after snapshot\r\n");
+  assert.ok(calls.every(call => call.command !== "remote_share"));
+});
+
+test("a rejected publish retries a fresh snapshot and disabling sharing cancels a queued retry", async context => {
+  const calls = [];
+  const previousWindow = globalThis.window, previousPerformance = globalThis.performance;
+  let clock = 0, timer, timerId = 0;
+  globalThis.performance = { now: () => clock };
+  globalThis.window = {
+    setTimeout(callback, delay) { timer = { callback, delay, id: ++timerId }; return timerId; },
+    clearTimeout(id) { if (timer?.id === id) timer = undefined; },
+  };
+  context.after(() => { globalThis.window = previousWindow; globalThis.performance = previousPerformance; });
+  let failPublish = true, failures = 2;
+  const session = sharedTerminal(context, async (command, args) => {
+    calls.push({ command, ...args });
+    if (command === "remote_publish" && failPublish) throw new Error("mock IPC error");
+    if (command === "remote_snapshot" && failures-- > 0) throw new Error("mock snapshot error");
+  });
+  async function runRetry(delay) {
+    assert.equal(timer?.delay, delay);
+    const { callback } = timer;
+    timer = undefined;
+    clock += delay;
+    callback();
+    await session.remoteWork;
+  }
+  session.writeOutput("latest local screen\r\n");
+  await write(session.term, "");
+  await session.remoteWork;
+  assert.equal(calls[1].cause, "publishFailed");
+  assert.ok(session.isRemoteSyncing && session.isRemoteShared);
+  await runRetry(1000);
+  assert.ok(session.isRemoteSyncing && session.isRemoteShared);
+  await runRetry(2000);
+  assert.equal(calls.at(-1).retries, 2);
+  assert.match(calls.at(-1).data, /latest local screen/);
+  assert.ok(!session.isRemoteSyncing && session.isRemoteShared);
+
+  failures = 1;
+  session.writeOutput("another failure\r\n");
+  await write(session.term, "");
+  await session.remoteWork;
+  assert.equal(timer.delay, 1000);
+  await session.setRemoteShared(false, false);
+  assert.equal(timer, undefined);
+  assert.ok(!session.isRemoteSyncing && !session.isRemoteShared);
+  assert.equal(calls.at(-1).command, "remote_share");
+  failPublish = false;
+  await session.setRemoteShared(true, false);
+  session.writeOutput("new share\r\n");
+  await write(session.term, "");
+  await session.remoteWork;
+  assert.equal(calls.at(-1).seq, 1);
+  assert.equal(calls.at(-1).data, "new share\r\n");
+});
+
 test("controller applies inherited permissions to new and restarted sessions and preserves exceptions", async () => {
   const storage = new Map();
   globalThis.localStorage = { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) };
@@ -350,9 +459,8 @@ test("controller applies inherited permissions to new and restarted sessions and
     return enabled ? { enabled: true, port: 18765, origins: [], sessions: [], clients: 0 } : null;
   } };
   const session = id => ({
-    id, generation: 1, isRunning: true, isRemoteShared: false, isRemoteControllable: false, isRemotePaused: false,
+    id, generation: 1, isRunning: true, isRemoteShared: false, isRemoteControllable: false, isRemoteSyncing: false,
     remoteInfo() { return { id: this.id, generation: this.generation, title: "会话 " + this.id }; },
-    resumeRemoteSharing() { this.isRemotePaused = false; },
     remoteDisabled() { this.isRemoteShared = false; this.isRemoteControllable = false; },
     async setRemoteShared(share, input) { this.isRemoteShared = share; this.isRemoteControllable = input; },
   });
@@ -384,11 +492,12 @@ test("controller applies inherited permissions to new and restarted sessions and
   assert.equal(exception.isRemoteShared, true);
   await controller.setPolicy(created, "control");
   assert.equal(created.isRemoteControllable, true);
-  created.isRemotePaused = true; created.remoteDisabled();
+  created.isRemoteSyncing = true;
   await controller.sync();
+  assert.equal(created.isRemoteShared, true);
+  await controller.setPolicy(created, "off");
   assert.equal(created.isRemoteShared, false);
   await controller.setPolicy(created, "control");
-  assert.equal(created.isRemoteShared, true);
   await Promise.all([controller.setDefaults({ share: true, input: false }), controller.setDefaults({ share: true, input: true })]);
   assert.equal(inherited.isRemoteControllable, true);
   assert.equal(ssh.isRemoteShared, true);
@@ -413,10 +522,9 @@ test("Agent and terminal share the same tabs and permission rules without exclud
   globalThis.localStorage={getItem:key=>storage.get(key)??null,setItem:(key,value)=>storage.set(key,value)};
   globalThis.remoteFixture={invoke:async(command,args)=>{calls.push([command,args]);return null;}};
   const session=id=>({
-    id,generation:1,isRunning:true,isRemoteShared:true,isRemoteControllable:false,isRemotePaused:false,isAgentMode:false,
+    id,generation:1,isRunning:true,isRemoteShared:true,isRemoteControllable:false,isRemoteSyncing:false,isAgentMode:false,
     remoteInfo(){return {id:this.id,generation:this.generation,title:"Session "+this.id};},
     setAgentRuntime(value){this.isAgentMode=Boolean(value);},
-    resumeRemoteSharing(){this.isRemotePaused=false;},
     remoteDisabled(){this.isRemoteShared=false;},
     async setRemoteShared(value,input){this.isRemoteShared=value;this.isRemoteControllable=value&&input;},
   });

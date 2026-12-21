@@ -313,7 +313,18 @@ async function connect(): Promise<void> {
       heartbeat = window.setInterval(() => send({ type: "ping" }), 15000);
     } else if (message.type === "sessions") {
       roster(message.sessions);
-    } else if ((message.type === "snapshot" || message.type === "output") && current && current.id === message.id && current.generation === message.generation) {
+    } else if ((message.type === "resync" || message.type === "snapshot" || message.type === "output")
+      && current && current.id === message.id && current.generation === message.generation) {
+      if (message.type === "resync") {
+        resetKeyState();
+        mirror.invalidate();
+        current = { ...current, controller: null, epoch: null };
+        screenReady = false;
+        awaitingSnapshot = true;
+        connectionState("正在重新同步…", "connecting");
+        syncControls();
+        return;
+      }
       if (message.type === "snapshot") {
         awaitingSnapshot = false;
         lastSeq = message.seq;
@@ -324,12 +335,13 @@ async function connect(): Promise<void> {
       }
       mirror.write({ ...message, snapshot: message.type === "snapshot" }, () => {
         if (socket !== next) return;
+        const acknowledged = send({ type: "ack", seq: message.seq });
         if (message.type === "snapshot") {
+          if (!acknowledged) { next.close(); return; }
           screenReady = true;
           connectionState("已连接", "connected");
           syncControls();
         }
-        send({ type: "ack", seq: message.seq });
         updateJump();
       });
     } else if (message.type === "error") {

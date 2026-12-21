@@ -24,6 +24,7 @@ const CLIENT_LIFETIME: Duration = Duration::from_secs(12 * 60 * 60);
 const PASSWORD_CLIENT_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const MAX_CLIENTS: usize = 8;
 const MAX_PAIR_TICKETS: usize = 128;
+const MAX_OUTPUT: usize = 128 * 1024;
 const MAX_SNAPSHOT: usize = 2 * 1024 * 1024;
 
 pub trait RemoteHost: Send + Sync {
@@ -95,6 +96,8 @@ pub struct SharedSession {
     pub epoch: Option<String>,
     #[serde(default)]
     pub seq: u64,
+    #[serde(skip)]
+    syncing: bool,
     #[serde(default)]
     pub cwd: Option<String>,
     #[serde(default)]
@@ -102,6 +105,10 @@ pub struct SharedSession {
     #[serde(default)]
     pub agent_status: Option<String>,
 }
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RecoveryCause { OutputBacklog, PublishFailed, SnapshotFailed }
 
 struct PairTicket {
     origin: String,
@@ -220,9 +227,11 @@ impl RemoteHub {
         let mut inner = self.inner.lock().unwrap();
         session.controller = None;
         session.epoch = None;
+        session.syncing = false;
         session.link_key = Some(uuid::Uuid::new_v4().to_string());
         if let Some(previous) = inner.sessions.get(&session.id).filter(|old| old.generation == session.generation) {
             session.seq = previous.seq;
+            session.syncing = previous.syncing;
             session.link_key.clone_from(&previous.link_key);
             if session.allow_control {
                 session.controller = previous.controller.clone();
@@ -250,22 +259,53 @@ impl RemoteHub {
         self.roster();
     }
 
-    pub fn publish(&self, id: u32, generation: u32, seq: u64, data: String, cols: u16, rows: u16) {
+    pub fn publish(&self, id: u32, generation: u32, seq: u64, data: String, cols: u16, rows: u16) -> Result<(), String> {
+        if data.len() > MAX_OUTPUT { return Err("终端输出块过大".into()); }
         let mut inner = self.inner.lock().unwrap();
-        let Some(session) = inner.sessions.get_mut(&id).filter(|session| session.generation == generation) else { return };
-        if seq <= session.seq || data.len() > 128 * 1024 { return; }
+        let session = inner.sessions.get_mut(&id).filter(|session| session.generation == generation).ok_or("会话已取消分享")?;
+        if session.syncing || seq != session.seq.saturating_add(1) { return Err("终端输出需要重新同步".into()); }
         session.seq = seq;
         session.cols = cols;
         session.rows = rows;
         let _ = self.events.send(json!({"type": "output", "id": id, "generation": generation, "seq": seq, "data": data, "cols": cols, "rows": rows}));
+        Ok(())
     }
 
-    pub fn snapshot(&self, request: String, id: u32, generation: u32, seq: u64, data: String, cols: u16, rows: u16) -> Result<(), String> {
+    fn begin_recovery(&self, id: u32, generation: u32, cause: RecoveryCause, pending_units: usize) -> Result<(), String> {
+        let reclaimed = {
+            let _input = self.input.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap();
+            let session = inner.sessions.get_mut(&id).filter(|session| session.generation == generation).ok_or("会话已取消分享")?;
+            if session.syncing { return Ok(()); }
+            session.syncing = true;
+            let reclaimed = session.controller.take().is_some();
+            session.epoch = None;
+            if reclaimed { self.host.control_changed(session); }
+            let _ = self.events.send(json!({"type": "resync", "id": id, "generation": generation}));
+            reclaimed
+        };
+        if reclaimed { self.roster(); }
+        crate::diagnostics::record(&format!("remote recovery started tab={id} generation={generation} cause={cause:?} pending_units={pending_units}"));
+        Ok(())
+    }
+
+    pub fn snapshot(&self, request: Option<String>, id: u32, generation: u32, seq: u64, data: String, cols: u16, rows: u16, retries: u32) -> Result<(), String> {
         if data.len() > MAX_SNAPSHOT { return Err("终端快照过大，请缩小回滚范围".into()); }
-        let inner = self.inner.lock().unwrap();
-        let session = inner.sessions.get(&id).filter(|session| session.generation == generation).ok_or("会话已取消分享")?;
-        if seq != session.seq { return Err("快照序号与输出不一致，请重新连接".into()); }
+        let mut inner = self.inner.lock().unwrap();
+        let session = inner.sessions.get_mut(&id).filter(|session| session.generation == generation).ok_or("会话已取消分享")?;
+        let recovered = request.is_none();
+        if recovered {
+            if !session.syncing || seq <= session.seq { return Err("恢复快照已失效".into()); }
+            session.seq = seq;
+            session.cols = cols;
+            session.rows = rows;
+            session.syncing = false;
+        } else if session.syncing || seq != session.seq {
+            return Err("快照序号与输出不一致，请重新连接".into());
+        }
         let _ = self.events.send(json!({"type": "snapshot", "request": request, "id": id, "generation": generation, "seq": seq, "data": data, "cols": cols, "rows": rows}));
+        drop(inner);
+        if recovered { crate::diagnostics::record(&format!("remote recovery completed tab={id} generation={generation} seq={seq} retries={retries}")); }
         Ok(())
     }
 
@@ -346,6 +386,7 @@ impl RemoteHub {
             return Err("设备授权已失效，请重新登录或扫码配对".into());
         }
         let session = inner.sessions.get_mut(&id).filter(|session| session.generation == generation).ok_or("会话已结束或取消分享")?;
+        if session.syncing { return Err("请等待画面同步完成".into()); }
         if !session.allow_control { return Err("电脑端尚未允许此会话接受远程输入".into()); }
         if session.controller.as_deref().is_some_and(|owner| owner != client) { return Err("其他设备正在控制此会话".into()); }
         session.controller = Some(client.into());
@@ -600,6 +641,7 @@ async fn run_socket(mut socket: WebSocket, hub: Arc<RemoteHub>, client: String) 
     let mut receiver = hub.events.subscribe();
     let mut attached: Option<(u32, u32)> = None;
     let mut snapshot_request: Option<String> = None;
+    let mut snapshot_ack = None;
     let mut ready = false;
     let mut last_seen = Instant::now();
     let mut snapshot_started = Instant::now();
@@ -622,19 +664,23 @@ async fn run_socket(mut socket: WebSocket, hub: Arc<RemoteHub>, client: String) 
                             let owns = hub.inner.lock().unwrap().sessions.get(&previous).is_some_and(|session| session.controller.as_deref() == Some(&client));
                             if owns { hub.reclaim(previous, Some(previous_generation)); }
                         }
-                        let exists = hub.inner.lock().unwrap().sessions.get(&id).is_some_and(|session| session.generation == generation);
-                        if exists {
+                        let syncing = hub.inner.lock().unwrap().sessions.get(&id).filter(|session| session.generation == generation).map(|session| session.syncing);
+                        if let Some(syncing) = syncing {
                             attached = Some((id, generation));
                             ready = false;
                             outstanding.clear();
-                            let request = secret();
-                            snapshot_request = Some(request.clone());
-                            snapshot_started = Instant::now();
-                            hub.host.snapshot(id, generation, &request)
+                            snapshot_request = None;
+                            snapshot_ack = None;
+                            if syncing { Ok(()) } else {
+                                let request = secret();
+                                snapshot_request = Some(request.clone());
+                                snapshot_started = Instant::now();
+                                hub.host.snapshot(id, generation, &request)
+                            }
                         } else { Err("此会话未分享或已结束".into()) }
                     }
                     ClientMessage::Claim { id, generation } => {
-                        if ready && attached == Some((id, generation)) { hub.claim(&client, id, generation) }
+                        if ready && snapshot_ack.is_none() && attached == Some((id, generation)) { hub.claim(&client, id, generation) }
                         else { Err("请等待画面同步完成".into()) }
                     }
                     ClientMessage::Release { id, generation } => {
@@ -643,7 +689,7 @@ async fn run_socket(mut socket: WebSocket, hub: Arc<RemoteHub>, client: String) 
                         Ok(())
                     }
                     ClientMessage::Input { id, generation, epoch, data } => {
-                        if ready && attached == Some((id, generation)) {
+                        if ready && snapshot_ack.is_none() && attached == Some((id, generation)) {
                             let input_hub = hub.clone();
                             let input_client = client.clone();
                             tokio::task::spawn_blocking(move || input_hub.remote_write(&input_client, id, generation, &epoch, &data)).await.unwrap_or_else(|_| Err("输入任务失败".into()))
@@ -651,10 +697,11 @@ async fn run_socket(mut socket: WebSocket, hub: Arc<RemoteHub>, client: String) 
                     }
                     ClientMessage::Resize { id, generation, epoch, cols, rows } => {
                         let allowed = hub.inner.lock().unwrap().sessions.get(&id).is_some_and(|session| session.generation == generation && session.controller.as_deref() == Some(&client) && session.epoch.as_deref() == Some(&epoch));
-                        if allowed && (20..=400).contains(&cols) && (5..=200).contains(&rows) { hub.host.resize(id, generation, cols, rows) }
+                        if ready && snapshot_ack.is_none() && attached == Some((id, generation)) && allowed && (20..=400).contains(&cols) && (5..=200).contains(&rows) { hub.host.resize(id, generation, cols, rows) }
                         else { Err("无效的尺寸或控制权已失效".into()) }
                     }
                     ClientMessage::Ack { seq } => {
+                        if snapshot_ack == Some(seq) { snapshot_ack = None; }
                         while outstanding.front().is_some_and(|sent| *sent <= seq) { outstanding.pop_front(); }
                         Ok(())
                     }
@@ -671,10 +718,20 @@ async fn run_socket(mut socket: WebSocket, hub: Arc<RemoteHub>, client: String) 
                     continue;
                 }
                 if attached != event["id"].as_u64().zip(event["generation"].as_u64()).map(|(id, generation)| (id as u32, generation as u32)) { continue; }
+                if kind == "resync" {
+                    ready = false;
+                    snapshot_request = None;
+                    snapshot_ack = None;
+                    outstanding.clear();
+                    if !send(&mut socket, &event).await { break; }
+                    continue;
+                }
                 if kind == "snapshot" {
-                    if snapshot_request.as_deref() != event["request"].as_str() { continue; }
+                    if event["request"].as_str().is_some_and(|request| snapshot_request.as_deref() != Some(request)) { continue; }
                     ready = true;
                     snapshot_request = None;
+                    snapshot_ack = event["seq"].as_u64();
+                    outstanding.clear();
                 } else if !ready { continue; }
                 if let Some(seq) = event["seq"].as_u64() { outstanding.push_back(seq); }
                 if outstanding.len() > 128 || !send(&mut socket, &event).await { break; }
@@ -827,13 +884,18 @@ pub fn remote_share(state: tauri::State<RemoteState>, session: SharedSession, en
 }
 
 #[tauri::command]
-pub fn remote_publish(state: tauri::State<RemoteState>, id: u32, generation: u32, seq: u64, data: String, cols: u16, rows: u16) {
-    if let Some(hub) = state.current() { hub.publish(id, generation, seq, data, cols, rows); }
+pub fn remote_publish(state: tauri::State<RemoteState>, id: u32, generation: u32, seq: u64, data: String, cols: u16, rows: u16) -> Result<(), String> {
+    state.current().ok_or("远程服务已关闭")?.publish(id, generation, seq, data, cols, rows)
 }
 
 #[tauri::command]
-pub fn remote_snapshot(state: tauri::State<RemoteState>, request: String, id: u32, generation: u32, seq: u64, data: String, cols: u16, rows: u16) -> Result<(), String> {
-    state.current().ok_or("远程服务已关闭")?.snapshot(request, id, generation, seq, data, cols, rows)
+pub fn remote_begin_recovery(state: tauri::State<RemoteState>, id: u32, generation: u32, cause: RecoveryCause, pending_units: usize) -> Result<(), String> {
+    state.current().ok_or("远程服务已关闭")?.begin_recovery(id, generation, cause, pending_units)
+}
+
+#[tauri::command]
+pub fn remote_snapshot(state: tauri::State<RemoteState>, request: Option<String>, id: u32, generation: u32, seq: u64, data: String, cols: u16, rows: u16, retries: Option<u32>) -> Result<(), String> {
+    state.current().ok_or("远程服务已关闭")?.snapshot(request, id, generation, seq, data, cols, rows, retries.unwrap_or_default())
 }
 
 #[tauri::command]
@@ -894,7 +956,7 @@ mod tests {
         assert!(qr_remaining <= CLIENT_LIFETIME);
         assert!(qr_remaining > CLIENT_LIFETIME - Duration::from_secs(10));
         hub.share(SharedSession { id: 1, generation: 1, link_key: None, title: "readonly".into(), cols: 80, rows: 24,
-            allow_control: false, controller: None, epoch: None, seq: 0, cwd: None, agent: None, agent_status: None }).unwrap();
+            allow_control: false, controller: None, epoch: None, seq: 0, syncing: false, cwd: None, agent: None, agent_status: None }).unwrap();
         assert!(hub.claim(&client, 1, 1).is_err());
         let mut headers = HeaderMap::new();
         headers.insert(header::COOKIE, HeaderValue::from_str(&format!("sterm_remote={password_cookie}")).unwrap());
@@ -1017,7 +1079,7 @@ mod tests {
     #[test]
     fn leases_reject_viewers_stale_packets_and_old_generations() {
         let (hub, host) = fixture();
-        let mut session = SharedSession { id: 1, generation: 2, link_key: None, title: "test".into(), cols: 80, rows: 24, allow_control: false, controller: None, epoch: None, seq: 0, cwd: None, agent: None, agent_status: None };
+        let mut session = SharedSession { id: 1, generation: 2, link_key: None, title: "test".into(), cols: 80, rows: 24, allow_control: false, controller: None, epoch: None, seq: 0, syncing: false, cwd: None, agent: None, agent_status: None };
         hub.share(session.clone()).unwrap();
         assert!(hub.claim("phone", 1, 2).is_err());
         session.allow_control = true;
@@ -1040,7 +1102,7 @@ mod tests {
         let (hub, _) = fixture();
         let mut session = SharedSession {
             id: 7, generation: 1, link_key: None, title: "session".into(), cols: 80, rows: 24,
-            allow_control: false, controller: None, epoch: None, seq: 0, cwd: None, agent: None, agent_status: None,
+            allow_control: false, controller: None, epoch: None, seq: 0, syncing: false, cwd: None, agent: None, agent_status: None,
         };
         hub.share(session.clone()).unwrap();
         assert!(hub.shared_link(7, 1).is_none());
@@ -1069,11 +1131,37 @@ mod tests {
     }
 
     #[test]
+    fn recovering_keeps_notification_links_and_rejects_snapshots_after_unsharing() {
+        let (hub, _) = fixture();
+        let mut session = SharedSession {
+            id: 7, generation: 1, link_key: None, title: "session".into(), cols: 80, rows: 24,
+            allow_control: true, controller: None, epoch: None, seq: 0, syncing: false, cwd: None, agent: None, agent_status: None,
+        };
+        hub.set_public_origin(Some("https://terminal.example".into()));
+        hub.share(session.clone()).unwrap();
+        let link = hub.shared_link(7, 1).unwrap();
+        let (pair, target) = link.split_once("&session=").unwrap();
+        hub.begin_recovery(7, 1, RecoveryCause::OutputBacklog, 1_048_577).unwrap();
+        session.title = "renamed while recovering".into();
+        hub.share(session).unwrap();
+        let current = hub.status().sessions.remove(0);
+        assert!(current.syncing);
+        assert_eq!(current.link_key.as_deref(), Some(target));
+        assert!(hub.shared_link(7, 1).unwrap().ends_with(&format!("&session={target}")));
+        let token = pair.split_once("#pair=").unwrap().1;
+        assert!(hub.pair(token, "https://terminal.example", "127.0.0.1".parse().unwrap()).is_ok());
+        assert!(hub.publish(7, 1, 1, "stale".into(), 80, 24).is_err());
+        hub.unshare(7, 1);
+        assert!(hub.snapshot(None, 7, 1, 2, "late".into(), 80, 24, 0).is_err());
+        assert!(hub.shared_link(7, 1).is_none());
+    }
+
+    #[test]
     fn notification_pairing_can_be_refreshed_and_password_mode_uses_login_links() {
         let (hub, _) = fixture();
         let session = SharedSession {
             id: 7, generation: 1, link_key: None, title: "session".into(), cols: 80, rows: 24,
-            allow_control: false, controller: None, epoch: None, seq: 0, cwd: None, agent: None, agent_status: None,
+            allow_control: false, controller: None, epoch: None, seq: 0, syncing: false, cwd: None, agent: None, agent_status: None,
         };
         hub.share(session.clone()).unwrap();
         let origin = "https://terminal.example";
@@ -1138,7 +1226,7 @@ mod tests {
         let mut headers=HeaderMap::new();
         headers.insert(header::COOKIE,HeaderValue::from_static("sterm_remote=cookie"));
         let session=SharedSession{id:1,generation:2,title:"agent".into(),cols:100,rows:30,allow_control:true,
-            controller:None,epoch:None,seq:0,cwd:None,agent:Some("claude".into()),agent_status:Some("idle".into()),link_key:None};
+            controller:None,epoch:None,seq:0,syncing:false,cwd:None,agent:Some("claude".into()),agent_status:Some("idle".into()),link_key:None};
         hub.share(session.clone()).unwrap();
         assert_eq!(hub.status().sessions.len(),1);
         assert_eq!(agents.list(true)["sessions"].as_array().unwrap().len(),1);
@@ -1171,7 +1259,7 @@ mod tests {
     fn downgrading_or_unsharing_immediately_invalidates_control() {
         let (hub, host) = fixture();
         let mut session = SharedSession { id: 1, generation: 2, link_key: None, title: "test".into(), cols: 80, rows: 24,
-            allow_control: true, controller: None, epoch: None, seq: 0, cwd: None, agent: None, agent_status: None };
+            allow_control: true, controller: None, epoch: None, seq: 0, syncing: false, cwd: None, agent: None, agent_status: None };
         hub.share(session.clone()).unwrap();
         hub.claim("phone", 1, 2).unwrap();
         let previous = hub.status().sessions[0].epoch.clone().unwrap();
@@ -1196,7 +1284,7 @@ mod tests {
     fn revoking_devices_rejects_auth_and_queued_claims_but_keeps_sessions() {
         let (hub, host) = fixture();
         hub.share(SharedSession { id: 1, generation: 2, link_key: None, title: "existing shell".into(), cols: 80, rows: 24,
-            allow_control: true, controller: None, epoch: None, seq: 0, cwd: None, agent: None, agent_status: None }).unwrap();
+            allow_control: true, controller: None, epoch: None, seq: 0, syncing: false, cwd: None, agent: None, agent_status: None }).unwrap();
         let origin = "http://127.0.0.1:8123";
         let pair = hub.issue_pair(origin).unwrap();
         let token = pair["url"].as_str().unwrap().split("#pair=").nth(1).unwrap();
@@ -1242,7 +1330,7 @@ mod tests {
         use tokio_tungstenite::{connect_async, tungstenite::{client::IntoClientRequest, Message as WsMessage}};
         let (hub, host) = fixture();
         hub.share(SharedSession { id: 7, generation: 3, link_key: None, title: "existing shell".into(), cols: 80, rows: 24,
-            allow_control: true, controller: None, epoch: None, seq: 0, cwd: None, agent: None, agent_status: None }).unwrap();
+            allow_control: true, controller: None, epoch: None, seq: 0, syncing: false, cwd: None, agent: None, agent_status: None }).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let origin = format!("http://{address}");
@@ -1263,7 +1351,7 @@ mod tests {
             while host.snapshots.lock().unwrap().is_empty() { tokio::task::yield_now().await; }
         }).await.unwrap();
         let snapshot_request = host.snapshots.lock().unwrap()[0].clone();
-        hub.snapshot(snapshot_request, 7, 3, 0, "existing screen".into(), 80, 24).unwrap();
+        hub.snapshot(Some(snapshot_request), 7, 3, 0, "existing screen".into(), 80, 24, 0).unwrap();
         async fn receive(socket: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>, kind: &str) -> Value {
             tokio::time::timeout(Duration::from_secs(3), async {
                 loop {
@@ -1276,8 +1364,9 @@ mod tests {
             }).await.unwrap()
         }
         assert_eq!(receive(&mut socket, "snapshot").await["data"], "existing screen");
-        hub.publish(7, 3, 1, "incremental".into(), 80, 24);
+        hub.publish(7, 3, 1, "incremental".into(), 80, 24).unwrap();
         assert_eq!(receive(&mut socket, "output").await["seq"], 1);
+        socket.send(WsMessage::Text(json!({"type": "ack", "seq": 0}).to_string().into())).await.unwrap();
         socket.send(WsMessage::Text(json!({"type": "claim", "id": 7, "generation": 3}).to_string().into())).await.unwrap();
         let roster = receive(&mut socket, "sessions").await;
         let epoch = roster["sessions"][0]["epoch"].as_str().unwrap();
@@ -1286,6 +1375,23 @@ mod tests {
             while host.input.lock().unwrap().is_empty() { tokio::task::yield_now().await; }
         }).await.unwrap();
         assert_eq!(*host.input.lock().unwrap(), vec!["test\r"]);
+        hub.begin_recovery(7, 3, RecoveryCause::PublishFailed, 0).unwrap();
+        assert_eq!(receive(&mut socket, "resync").await["id"], 7);
+        assert!(hub.local_write_allowed(7, 3));
+        assert!(hub.remote_write(hello["clientId"].as_str().unwrap(), 7, 3, epoch, "stale").is_err());
+        assert!(hub.snapshot(Some("stale request".into()), 7, 3, 1, "stale".into(), 80, 24, 0).is_err());
+        hub.snapshot(None, 7, 3, 4, "recovered screen".into(), 100, 31, 2).unwrap();
+        let recovered = receive(&mut socket, "snapshot").await;
+        assert_eq!(recovered["data"], "recovered screen");
+        assert_eq!(recovered["seq"], 4);
+        assert!(recovered["request"].is_null());
+        socket.send(WsMessage::Text(json!({"type": "claim", "id": 7, "generation": 3}).to_string().into())).await.unwrap();
+        assert_eq!(receive(&mut socket, "error").await["message"], "请等待画面同步完成");
+        socket.send(WsMessage::Text(json!({"type": "ack", "seq": 4}).to_string().into())).await.unwrap();
+        hub.publish(7, 3, 5, "after recovery".into(), 100, 31).unwrap();
+        assert_eq!(receive(&mut socket, "output").await["seq"], 5);
+        socket.send(WsMessage::Text(json!({"type": "claim", "id": 7, "generation": 3}).to_string().into())).await.unwrap();
+        assert_ne!(receive(&mut socket, "sessions").await["sessions"][0]["epoch"], epoch);
         socket.close(None).await.unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
             while !hub.local_write_allowed(7, 3) { tokio::task::yield_now().await; }

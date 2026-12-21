@@ -176,7 +176,7 @@ export function renderRemoteSettings(controller: RemoteController): { page: HTML
     find("address-hint").textContent = addressKind === "lan" ? "手机与电脑连接同一网络" : "通过 HTTPS 访问，无需在同一网络";
     page.querySelectorAll<HTMLButtonElement>("[data-address]").forEach(button => button.setAttribute("aria-pressed", String(button.dataset.address === addressKind)));
     if (origin !== previous) { if (origin) void generateQr(); else clearQr(); }
-    const key = JSON.stringify(controller.sessions.map(session => [session.id, session.title, session.isRunning, session.isRemotePaused, session.agentState.status, session.isAgentMode, controller.agents.find(row=>row.tabId===session.id)?.state, controller.policy(session), controller.defaults, busy]));
+    const key = JSON.stringify(controller.sessions.map(session => [session.id, session.title, session.isRunning, session.isRemoteSyncing, session.agentState.status, session.isAgentMode, controller.agents.find(row=>row.tabId===session.id)?.state, controller.policy(session), controller.defaults, busy]));
     if (key !== sessionsKey) {
       sessionsKey = key;
       find("session-count").textContent = String(controller.sessions.length);
@@ -191,7 +191,7 @@ export function renderRemoteSettings(controller: RemoteController): { page: HTML
         const detail = document.createElement("small");
         const policy = controller.policy(session);
         const permission = resolveRemotePermission(policy, controller.defaults);
-        const effective = !session.isRunning ? "未运行" : !permission.share ? "未分享" : session.isRemotePaused ? "已暂停分享，请重新选择权限恢复" : permission.input ? (session.isAgentMode?"Agent 可操作 · 终端可接管":"允许接管") : "只读";
+        const effective = !session.isRunning ? "未运行" : !permission.share ? "未分享" : session.isRemoteSyncing ? "正在重新同步终端画面" : permission.input ? (session.isAgentMode?"Agent 可操作 · 终端可接管":"允许接管") : "只读";
         detail.textContent = (session.isAgentMode?"Agent 已接入 · ":"")+(policy==="inherit"?"跟随默认":"单独设置")+" · "+effective;
         description.append(name, detail);
         const select = document.createElement("select");

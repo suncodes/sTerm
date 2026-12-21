@@ -89,7 +89,6 @@ export class RemoteController {
 
   async setPolicy(session: TerminalSession, policy: RemotePolicy): Promise<void> {
     this.policies.set(session, policy);
-    session.resumeRemoteSharing();
     await this.sync();
   }
 
@@ -126,7 +125,7 @@ export class RemoteController {
         const policy = this.policy(session);
         const permission = resolveRemotePermission(policy, this.defaults);
         const info = session.remoteInfo();
-        const enabled = permission.share && session.isRunning && !session.isRemotePaused;
+        const enabled = permission.share && session.isRunning;
         const key = JSON.stringify([info.generation, info.title, info.cwd, info.agent, info.agentStatus, enabled, permission.input]);
         if (this.synced.get(session) === key && session.isRemoteShared === enabled
           && (!enabled || session.isRemoteControllable === permission.input)) continue;
@@ -147,7 +146,6 @@ export class RemoteController {
       }
     }
     this.synced.clear();
-    for (const session of this.sessions) session.resumeRemoteSharing();
     this.keepAlive.setEnabled(true);
     await this.sync();
     await this.refresh();

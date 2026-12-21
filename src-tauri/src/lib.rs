@@ -566,6 +566,7 @@ pub fn run() {
             remote::remote_stop,
             remote::remote_share,
             remote::remote_publish,
+            remote::remote_begin_recovery,
             remote::remote_snapshot,
             remote::remote_reclaim,
             remote::remote_revoke_clients,

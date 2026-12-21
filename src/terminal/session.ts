@@ -19,6 +19,23 @@ import { PendingTerminalSequence } from "../remote/pending";
 import { formatSshTarget, SshConnection, type SshOptions } from "../ssh/connection";
 import { renderSshProgress, renderSshPrompt } from "../ssh/forms";
 
+const REMOTE_FRAME_LIMIT = 32768;
+const REMOTE_PENDING_LIMIT = 1024 * 1024;
+const REMOTE_PENDING_FRAMES = 256;
+const REMOTE_SNAPSHOT_LIMIT = 2 * 1024 * 1024;
+
+interface RemoteFrame { data: string; cols: number; rows: number; }
+
+type RemoteRecoveryCause = "outputBacklog" | "publishFailed" | "snapshotFailed";
+
+interface RemoteRecovery {
+  cause: RemoteRecoveryCause;
+  pendingUnits: number;
+  captured: boolean;
+  retries: number;
+  retryAt: number;
+}
+
 /** 状态栏：当前活动终端尺寸 */
 function updateStatusSize(cols: number, rows: number): void {
   const el = document.getElementById("status-size");
@@ -95,13 +112,16 @@ export class TerminalSession {
   private flushTimer: number | null = null;
   private alive = false;
   private remoteShared = false;
-  private remotePaused = false;
   private permissionQueue: Promise<void> = Promise.resolve();
   private remoteAllowControl = false;
   private remoteControlled = false;
   private remoteSeq = 0;
-  private remoteQueue: Promise<unknown> = Promise.resolve();
-  private remoteBytes = 0;
+  private remoteWork: Promise<void> | undefined;
+  private remoteRetry: number | undefined;
+  private remoteFrames: RemoteFrame[] = [];
+  private remotePendingUnits = 0;
+  private remoteRequests: string[] = [];
+  private remoteRecovery: RemoteRecovery | undefined;
   private serializeAddon: SerializeAddon | undefined;
   private pendingSequence = new PendingTerminalSequence();
   private remoteBanner: HTMLElement;
@@ -274,7 +294,6 @@ export class TerminalSession {
     this.starting = true;
     this.agentRuntimeId = null;
     if (this.remoteShared) await this.setRemoteShared(false, false).catch(() => this.remoteDisabled());
-    this.remotePaused = false;
     this.alive = false;
     const generation = ++this.generation;
     this.cwdReported = false;
@@ -563,7 +582,7 @@ export class TerminalSession {
       this.term.write("\x18", () => { this.outputGeneration = generation; this.pendingSequence.reset(); });
     }
     for (let index = 0; index < text.length;) {
-      let end = Math.min(index + 32768, text.length);
+      let end = Math.min(index + REMOTE_FRAME_LIMIT, text.length);
       if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1])) end--;
       const chunk = text.slice(index, end);
       this.term.write(chunk, () => {
@@ -596,8 +615,7 @@ export class TerminalSession {
   setAgentRuntime(runtimeId:string|null):void{this.agentRuntimeId=runtimeId;}
   get isAgentMode(): boolean { return this.agentRuntimeId !== null; }
   get isRemoteShared(): boolean { return this.remoteShared; }
-  get isRemotePaused(): boolean { return this.remotePaused; }
-  resumeRemoteSharing(): void { this.remotePaused = false; }
+  get isRemoteSyncing(): boolean { return this.remoteRecovery !== undefined; }
   get isRemoteControllable(): boolean { return this.remoteAllowControl; }
 
   setRemoteShared(enabled: boolean, allowControl: boolean): Promise<void> {
@@ -615,31 +633,46 @@ export class TerminalSession {
     const wasShared = this.remoteShared;
     const previousAllow = this.remoteAllowControl;
     const previousSeq = this.remoteSeq;
-    this.remoteAllowControl = allowControl;
-    if (!enabled) this.remoteShared = false;
-    if (enabled && !wasShared) this.remoteSeq = 0;
     try {
-      await this.remoteQueue;
+      if (!enabled) {
+        this.remoteShared = false;
+        this.clearRemoteOutput();
+      }
+      if (!enabled || !wasShared) await this.remoteWork;
       if (this.disposed || generation !== this.generation) return;
+      if (enabled && !wasShared) this.remoteSeq = 0;
+      this.remoteAllowControl = allowControl;
       await invoke("remote_share", { session: this.remoteInfo(), enabled });
       if (this.disposed || generation !== this.generation || enabled && !this.alive) {
         await invoke("remote_share", { session: { ...this.remoteInfo(), generation }, enabled: false }).catch(() => {});
         return;
       }
       this.remoteShared = enabled;
+      if (enabled) this.scheduleRemoteOutput();
+      else this.clearRemoteOutput();
     } catch (error) {
       this.remoteShared = wasShared;
       this.remoteAllowControl = previousAllow;
-      this.remoteSeq = previousSeq;
+      if (!wasShared) this.remoteSeq = previousSeq;
+      if (!enabled && wasShared && this.canSendRemote(generation)) this.recoverRemote("snapshotFailed");
       throw error;
     }
   }
 
-  remoteDisabled(paused = false): void {
-    this.remotePaused = paused;
+  remoteDisabled(): void {
     this.remoteShared = false;
     this.remoteAllowControl = false;
+    this.clearRemoteOutput();
     this.applyRemoteControl({ ...this.remoteInfo(), controller: null });
+  }
+
+  private clearRemoteOutput(): void {
+    if (this.remoteRetry !== undefined) window.clearTimeout(this.remoteRetry);
+    this.remoteRetry = undefined;
+    this.remoteFrames = [];
+    this.remotePendingUnits = 0;
+    this.remoteRequests = [];
+    this.remoteRecovery = undefined;
   }
 
   applyRemoteControl(session: SharedSession): void {
@@ -660,39 +693,145 @@ export class TerminalSession {
   }
 
   private publishRemote(data: string): void {
-    if (!this.remoteShared) return;
-    const info = this.remoteInfo();
-    info.seq = ++this.remoteSeq;
-    this.remoteBytes += data.length;
-    if (this.remoteBytes > 1024 * 1024) {
-      this.remoteBytes -= data.length;
-      this.remoteDisabled(true);
-      void this.remoteQueue.then(() => invoke("remote_share", { session: info, enabled: false })).catch(error => console.warn("暂停远程分享失败", error));
-      showToast("远程输出积压，已暂停分享；可在设置中重新选择此会话权限恢复");
+    if (!this.canSendRemote(this.generation) || this.remoteRecovery && !this.remoteRecovery.captured) return;
+    const { cols, rows } = this.term;
+    const previous = this.remoteFrames[this.remoteFrames.length - 1];
+    const merge = previous !== undefined && previous.cols === cols && previous.rows === rows
+      && previous.data.length + data.length <= REMOTE_FRAME_LIMIT;
+    const pending = this.remotePendingUnits + data.length;
+    if (pending > REMOTE_PENDING_LIMIT || !merge && this.remoteFrames.length >= REMOTE_PENDING_FRAMES) {
+      this.recoverRemote("outputBacklog", pending);
       return;
     }
-    this.remoteQueue = this.remoteQueue.catch(() => {}).then(() => invoke("remote_publish", { ...info, data }))
-      .catch(error => {
-        if (!this.remoteShared) return;
-        this.remoteDisabled(true);
-        void invoke("remote_share", { session: info, enabled: false }).catch(() => {});
-        showToast("远程画面同步失败，已暂停分享：" + String(error));
-      })
-      .finally(() => { this.remoteBytes -= data.length; });
+    if (merge) previous.data += data;
+    else this.remoteFrames.push({ data, cols, rows });
+    this.remotePendingUnits = pending;
+    this.scheduleRemoteOutput();
   }
 
   captureRemote(request: string, generation: number): void {
-    if (!this.remoteShared || generation !== this.generation) return;
+    if (!this.isRunning || generation !== this.generation) return;
+    if (this.remoteRequests.length >= 16) this.remoteRequests.shift();
+    this.remoteRequests.push(request);
+    this.scheduleRemoteOutput();
+  }
+
+  private canSendRemote(generation: number): boolean {
+    return this.isRunning && this.remoteShared && this.generation === generation;
+  }
+
+  private recoverRemote(cause: RemoteRecoveryCause, pendingUnits = this.remotePendingUnits): void {
+    const starting = !this.remoteRecovery;
+    this.remoteFrames = [];
+    this.remotePendingUnits = 0;
+    this.remoteRecovery = { cause, pendingUnits, captured: false, retries: 0, retryAt: 0 };
+    this.scheduleRemoteOutput();
+    if (starting) this.opts?.onLifecycle?.();
+  }
+
+  private scheduleRemoteOutput(): void {
+    const generation = this.generation;
+    if (!this.canSendRemote(generation) || this.remoteWork || this.remoteRetry !== undefined) return;
+    if (!this.remoteRecovery && !this.remoteFrames.length && !this.remoteRequests.length) return;
+    const delay = (this.remoteRecovery?.retryAt ?? 0) - performance.now();
+    if (delay > 0) {
+      this.remoteRetry = window.setTimeout(() => {
+        this.remoteRetry = undefined;
+        this.scheduleRemoteOutput();
+      }, delay);
+      return;
+    }
+    this.remoteWork = Promise.resolve().then(() => this.drainRemoteOutput(generation)).finally(() => {
+      this.remoteWork = undefined;
+      this.scheduleRemoteOutput();
+    });
+  }
+
+  private async drainRemoteOutput(generation: number): Promise<void> {
+    while (this.canSendRemote(generation)) {
+      const recovery = this.remoteRecovery;
+      if (recovery) {
+        if (recovery.retryAt > performance.now()) return;
+        await this.sendRecoverySnapshot(generation, recovery);
+        continue;
+      }
+      const request = this.remoteRequests.shift();
+      if (request) {
+        await this.sendRequestedSnapshot(generation, request);
+        continue;
+      }
+      const frame = this.remoteFrames.shift();
+      if (!frame) return;
+      this.remotePendingUnits -= frame.data.length;
+      await this.sendRemoteFrame(generation, frame);
+    }
+  }
+
+  private async sendRemoteFrame(generation: number, frame: RemoteFrame): Promise<boolean> {
+    try {
+      await invoke("remote_publish", { id: this.id, generation, seq: ++this.remoteSeq, ...frame });
+      return true;
+    } catch {
+      if (this.canSendRemote(generation) && !this.remoteRecovery) this.recoverRemote("publishFailed");
+      return false;
+    }
+  }
+
+  private async sendRequestedSnapshot(generation: number, request: string): Promise<void> {
+    try {
+      const snapshot = await this.readRemoteSnapshot(generation);
+      if (!snapshot) return;
+      for (const frame of snapshot.pending) {
+        if (!this.canSendRemote(generation) || this.remoteRecovery || !await this.sendRemoteFrame(generation, frame)) return;
+      }
+      if (!this.canSendRemote(generation) || this.remoteRecovery) return;
+      await invoke("remote_snapshot", { id: this.id, generation, seq: this.remoteSeq, request, ...snapshot.frame });
+    } catch {
+      if (this.canSendRemote(generation) && !this.remoteRecovery) this.recoverRemote("snapshotFailed");
+    }
+  }
+
+  private async sendRecoverySnapshot(generation: number, recovery: RemoteRecovery): Promise<void> {
+    try {
+      await invoke("remote_begin_recovery", { id: this.id, generation, cause: recovery.cause, pendingUnits: recovery.pendingUnits });
+      if (!this.canSendRemote(generation)) return;
+      const snapshot = await this.readRemoteSnapshot(generation, recovery);
+      if (!snapshot || !this.canSendRemote(generation) || this.remoteRecovery !== recovery) return;
+      await invoke("remote_snapshot", { id: this.id, generation, seq: ++this.remoteSeq, retries: recovery.retries, ...snapshot.frame });
+      if (this.remoteRecovery === recovery) {
+        this.remoteRecovery = undefined;
+        this.opts?.onLifecycle?.();
+      }
+    } catch {
+      if (this.remoteRecovery !== recovery) return;
+      this.remoteFrames = [];
+      this.remotePendingUnits = 0;
+      recovery.captured = false;
+      recovery.retryAt = performance.now() + Math.min(15000, 1000 * 2 ** Math.min(recovery.retries, 4));
+      recovery.retries++;
+    }
+  }
+
+  private readRemoteSnapshot(generation: number, recovery?: RemoteRecovery): Promise<{ frame: RemoteFrame; pending: RemoteFrame[] } | undefined> {
     if (this.flushTimer !== null) { window.clearTimeout(this.flushTimer); this.flushTimer = null; }
     this.flush();
     if (!this.serializeAddon) { this.serializeAddon = new SerializeAddon(); this.term.loadAddon(this.serializeAddon); }
-    this.term.write("\x00", () => {
-      if (!this.remoteShared || generation !== this.generation || this.disposed) return;
-      const info = this.remoteInfo();
-      let data: string;
-      try { data = this.serializeAddon!.serialize({ scrollback: 300 }) + this.pendingSequence.snapshot(); }
-      catch (error) { console.warn("等待终端控制序列完成后才能同步", error); return; }
-      this.remoteQueue = this.remoteQueue.catch(() => {}).then(() => invoke("remote_snapshot", { ...info, data, request })).catch(error => console.warn("远程画面同步失败", error));
+    const serialize = this.serializeAddon;
+    return new Promise((resolve, reject) => {
+      this.term.write("\x00", () => {
+        if (!this.canSendRemote(generation) || this.remoteRecovery !== recovery) { resolve(undefined); return; }
+        try {
+          const suffix = this.pendingSequence.snapshot();
+          let data = serialize.serialize({ scrollback: 300 }) + suffix;
+          if (new TextEncoder().encode(data).length > REMOTE_SNAPSHOT_LIMIT) data = serialize.serialize({ scrollback: 0 }) + suffix;
+          // 此回调后的输出进入新队列，不能包含在当前快照的序号内。
+          const pending = this.remoteFrames;
+          this.remoteFrames = [];
+          this.remotePendingUnits = 0;
+          if (recovery) recovery.captured = true;
+          resolve({ frame: { data, cols: this.term.cols, rows: this.term.rows }, pending });
+        } catch (error) { reject(error); }
+      });
     });
   }
 
@@ -949,6 +1088,7 @@ export class TerminalSession {
     if (this.disposed) return;
     this.disposed = true;
     this.alive = false;
+    this.clearRemoteOutput();
     this.cancelResize();
     this.resizeObserver.disconnect();
     this.sshPromptAbort?.abort();

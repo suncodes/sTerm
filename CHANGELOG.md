@@ -4,6 +4,12 @@ All notable changes to sTerm are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.7] - 2026-12-21
+
+### Fixed
+
+- Automatically restore the remote terminal from a fresh screen snapshot after output backlog or delivery failure, keeping the session shared and its Feishu links valid.
+
 ## [0.3.6] - 2026-12-18
 
 ### Added
