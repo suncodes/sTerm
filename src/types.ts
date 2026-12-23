@@ -48,4 +48,4 @@ export interface AgentSession {
   last_used: number;
 }
 
-export type AgentName = "claude" | "codex" | "pi";
+export type AgentName = "claude" | "codex" | "pi" | "agy";

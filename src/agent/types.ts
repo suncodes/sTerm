@@ -15,7 +15,7 @@ export interface AgentBlockDetails { errorType?: string | null; detailedExplanat
 export interface AgentSession {
   protocolVersion: number;
   readOnly?: boolean;
-  runtimeId: string; sessionId: string; tabId: number; generation: number; agent: "claude" | "codex";
+  runtimeId: string; sessionId: string; tabId: number; generation: number; agent: "claude" | "codex" | "agy";
   title: string; cwd: string; model: string; models: string[]; policy: string; state: string;
   turnId: string; seq: number; settingsRevision: number; shared: boolean; allowControl: boolean; error: string | null;
   capabilities: { send: boolean; stop: boolean; models: boolean; plan: boolean; policy: boolean; approvals: boolean; end?: boolean; queue?: boolean };

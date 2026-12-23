@@ -23,6 +23,7 @@ pub(super) struct Connection {
     next: AtomicU64,
     sockets: Mutex<HashMap<String, mpsc::Sender<Vec<u8>>>>,
     listeners: Mutex<HashMap<String, u16>>,
+    forwards: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     closed: std::sync::atomic::AtomicBool,
 }
 
@@ -32,7 +33,7 @@ impl Connection {
         let connection = Arc::new(Self {
             app, tab, generation, environment, ready: Default::default(), runtimes: Default::default(),
             codex: Default::default(), launch: Default::default(), stopped: Notify::new(), shutdown: Notify::new(), ready_notify: Notify::new(),
-            tx, pending: Default::default(), next: AtomicU64::new(1), sockets: Default::default(), listeners: Default::default(),
+            tx, pending: Default::default(), next: AtomicU64::new(1), sockets: Default::default(), listeners: Default::default(), forwards: Default::default(),
             closed: std::sync::atomic::AtomicBool::new(false),
         });
         let writer = connection.clone();
@@ -181,11 +182,13 @@ impl Connection {
         Ok(())
     }
 
-    pub async fn forward(self: &Arc<Self>, port: u16) -> Result<String, String> {
+    pub async fn forward_port(self: &Arc<Self>, port: u16, runtime: &str) -> Result<u16, String> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.map_err(|error| error.to_string())?;
-        let address = format!("ws://127.0.0.1:{}", listener.local_addr().map_err(|error| error.to_string())?.port());
+        let local_port = listener.local_addr().map_err(|error| error.to_string())?.port();
+        let runtimes = self.runtimes.lock().unwrap();
+        if self.closed.load(Ordering::Relaxed) || !runtimes.iter().any(|owned| owned == runtime) { return Err("原生运行实例已结束".into()); }
         let connection = self.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             loop {
                 if connection.closed.load(Ordering::Relaxed) { break; }
                 tokio::select! {
@@ -198,7 +201,8 @@ impl Connection {
                 }
             }
         });
-        Ok(address)
+        if let Some(previous) = self.forwards.lock().unwrap().insert(runtime.into(), task) { previous.abort(); }
+        Ok(local_port)
     }
 
     pub async fn reverse(&self, endpoint: &str, runtime: &str) -> Result<String, String> {
@@ -211,10 +215,14 @@ impl Connection {
     }
 
     pub async fn retire_runtime(&self, runtime: &str) {
+        {
+            let mut runtimes = self.runtimes.lock().unwrap();
+            runtimes.retain(|owned|owned != runtime);
+            if let Some(forward) = self.forwards.lock().unwrap().remove(runtime) { forward.abort(); }
+        }
         self.listeners.lock().unwrap().remove(runtime);
         let _ = self.call("retire",json!({"runtimeId":runtime})).await;
         self.codex.lock().await.take();
-        self.runtimes.lock().unwrap().retain(|owned|owned != runtime);
     }
 
     pub fn stop(&self) {
@@ -227,6 +235,7 @@ impl Connection {
         if self.closed.swap(true, Ordering::Relaxed) { return; }
         crate::diagnostics::record(&format!("linux disconnected tab={} generation={}",self.tab,self.generation));
         self.pending.lock().unwrap().clear(); self.sockets.lock().unwrap().clear();
+        for (_, forward) in std::mem::take(&mut *self.forwards.lock().unwrap()) { forward.abort(); }
         let hub = &self.app.state::<super::State>().hub;
         for runtime in self.runtimes.lock().unwrap().iter() { hub.disconnect(runtime); }
         self.ready_notify.notify_waiters(); self.stopped.notify_waiters();

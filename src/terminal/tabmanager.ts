@@ -189,7 +189,7 @@ export class TabManager {
     const st = session.agentState.status;
     const name = session.agentState.agent;
     const label = AGENT_STATUS_LABELS[st];
-    el.textContent = st !== "none" && name ? `${name} ${label}` : "";
+    el.textContent = st !== "none" && name ? `${name === "agy" ? "Antigravity" : name} ${label}` : "";
     el.dataset.status = st;
   }
 

@@ -46,6 +46,7 @@ function policyLabel(row:AgentSession):string{
   if(selected)return selected.label;
   if(row.permissions?.current?.profile===":danger-full-access")return "Full Access";
   if(row.agent==="claude")return row.policy==="plan"?"Plan":row.policy==="acceptEdits"?"允许编辑":row.policy||"由 Claude 管理";
+  if(row.agent==="agy")return row.policy||"由 Antigravity 管理";
   return row.policy.startsWith("workspaceWrite")?"工作区写入":row.policy.startsWith("readOnly")?"只读":row.policy||"由 Codex 管理";
 }
 function showNotice(text=""):void{byId("notice-text").textContent=text;notice.hidden=!text;}
@@ -63,7 +64,9 @@ async function request<T>(path:string,body?:unknown):Promise<T>{
   return response.json() as Promise<T>;
 }
 function syncControls():void{
-  const row=active(),write=writable(),available=write&&Boolean(row?.capabilities.send)&&row?.state!=="blocked"&&row?.activity?.kind!=="blocked",sending=submitting.has(current);
+  const row=active(),write=writable(),sending=submitting.has(current);
+  const agyBusy=row?.agent==="agy"&&busy(row);
+  const available=write&&Boolean(row?.capabilities.send)&&row?.state!=="blocked"&&row?.activity?.kind!=="blocked"&&!agyBusy;
   draft.disabled=!available||sending;
   byId<HTMLButtonElement>("agent-send").disabled=!available||sending||!draft.value.trim();
   byId("agent-send").textContent=sending?"确认中…":busy()?"追加":"发送";
@@ -79,7 +82,7 @@ function syncControls():void{
   byId("composer-toggle").setAttribute("aria-expanded",String(!composerCollapsed));
   byId("composer-draft-hint").textContent=composerCollapsed&&draft.value?"草稿已保留":"";
   byId("composer-unavailable").hidden=available||row?.state==="blocked";
-  byId("composer-unavailable").textContent=!row?"在电脑终端使用 Agent 后，从会话列表选择":!connected?"草稿已保留，恢复连接后可继续发送":row.state==="exited"?"会话已结束，内容已保留":row.state==="offline"?"Agent 已断开，等待电脑端恢复":row.readOnly?"当前 Agent 仅支持查看，请在原终端操作":!row.allowControl?"当前为只读，电脑端可修改分享权限":row.state==="blocked"?"请查看安全阻断卡片中的可用操作":"正在连接 Agent…";
+  byId("composer-unavailable").textContent=!row?"在电脑终端使用 Agent 后，从会话列表选择":!connected?"草稿已保留，恢复连接后可继续发送":row.state==="exited"?"会话已结束，内容已保留":row.state==="offline"?"Agent 已断开，等待电脑端恢复":row.readOnly?"当前 Agent 仅支持查看，请在原终端操作":!row.allowControl?"当前为只读，电脑端可修改分享权限":row.state==="blocked"?"请查看安全阻断卡片中的可用操作":agyBusy?"当前回合结束后可继续发送":"正在连接 Agent…";
   byId("agent-input-hint").textContent=busy()?"由当前 Agent 安排执行":"电脑端与网页均可操作";
   draft.placeholder=busy()?"补充要求，追加到当前会话…":"继续这个会话…";
   const stop=byId<HTMLButtonElement>("agent-stop");
@@ -335,7 +338,7 @@ function fillSheet():void{
   else if(sheetType==="queue")html=heading(row?.capabilities.queue?"原生输入队列":"已追加的消息")+'<p class="sheet-description">'+(row?.capabilities.queue?"与电脑端共享的真实队列。执行前可以编辑、删除、调整顺序。":"Agent 已接受这些输入，后续安排由 Claude 决定。")+'</p>'+(row?.capabilities.queue?(row.queuedInputs??[]).map((item,index)=>'<section class="queued-item" data-queue-id="'+esc(item.id)+'"><textarea name="queue-'+esc(item.id)+'" aria-label="队列消息" maxlength="32768">'+esc(item.text)+'</textarea><div class="interaction-decisions"><button class="subtle-button" data-queue-operation="update">保存</button><button class="subtle-button" data-queue-operation="delete">删除</button><button class="subtle-button" data-queue-operation="up" '+(!index?"disabled":"")+'>上移</button><button class="subtle-button" data-queue-operation="start">立即执行</button></div></section>').join(""):(queues.get(current)??[]).map((text,i)=>'<div class="detail-code">'+(i+1)+'. '+esc(text)+'</div>').join(""))+'<p class="sheet-footnote">停止当前回合不会自动清空队列。</p>';
   else if(sheetType==="more")html=heading("会话选项")+'<button class="menu-item" data-open="sessions">'+icon("list")+'所有会话</button><button class="menu-item" data-open="info">'+icon("monitor")+'会话信息</button>'+(row?.tasks?.length?'<button class="menu-item" data-open="tasks">'+icon("list")+'任务记录<span class="menu-value">'+row.tasks.length+' 项</span></button>':"")+(row?.notices?.length?'<button class="menu-item" data-open="notices">'+icon("list")+'运行提示记录<span class="menu-value">'+row.notices.length+' 条</span></button>':"")+'<button class="menu-item" data-open="display">'+icon("settings")+'显示设置</button><button class="menu-item" data-copy-link>'+icon("copy")+'复制会话链接</button><button class="menu-item" data-reconnect>'+icon("refresh")+'重新连接</button>'+(row?.capabilities.end?'<button class="menu-item danger" data-open="end-confirm" '+(!writable()?"disabled":"")+'>'+icon("stop")+'结束 Agent 会话</button>':"");
   else if(sheetType==="end-confirm"&&row)html=heading("结束 Agent 会话？")+'<p class="sheet-description">将结束电脑端的「'+esc(row.title)+'」。网页保留已显示的内容。仅中断当前回复请使用「停止生成」。</p><div class="confirm-actions"><button class="subtle-button" data-close-sheet>取消</button><button class="danger-button" data-end>结束会话</button></div>';
-  else if(sheetType==="info")html=heading("会话信息")+(row?'<pre class="detail-code">'+esc(row.title)+'\n'+esc(row.cwd)+'\n'+esc(row.agent)+' · '+esc(row.model)+'\n执行权限：'+esc(policyLabel(row))+'\n网页：'+(row.allowControl?"允许操作":"只读")+'</pre>':'<p class="sheet-description">暂无共享会话。</p>');
+  else if(sheetType==="info")html=heading("会话信息")+(row?'<pre class="detail-code">'+esc(row.title)+'\n'+esc(row.cwd)+'\n'+esc(row.agent==="agy"?"Antigravity":row.agent)+' · '+esc(row.model)+'\n执行权限：'+esc(policyLabel(row))+'\n网页：'+(row.allowControl?"允许操作":"只读")+'</pre>':'<p class="sheet-description">暂无共享会话。</p>');
   else if(sheetType==="display")html=heading("显示设置")+'<p class="sheet-description">只改变网页消息，不影响电脑终端。</p><div class="menu-item">消息字号<span class="menu-value"><button class="subtle-button" data-font="-1" aria-label="减小字号">−</button> '+displaySize+' px <button class="subtle-button" data-font="1" aria-label="增大字号">+</button></span></div>';
   byId("sheet").innerHTML=html;
   if(sheetType==="task-detail"&&row){
@@ -604,7 +607,7 @@ byId("queue-add").onclick=()=>{
 
 draft.oninput=()=>{saveDraft(current,draft.value);syncControls();};
 byId<HTMLFormElement>("agent-composer").onsubmit=event=>{
-  event.preventDefault();const row=active();if(!row||!draft.value.trim()||submitting.has(current)||!writable()||!row.capabilities.send)return;
+  event.preventDefault();const row=active();if(!row||!draft.value.trim()||submitting.has(current)||!writable()||!row.capabilities.send||(row.agent==="agy"&&busy(row)))return;
   const text=draft.value,id=current,key=draftKey(id,row.sessionId),queued=busy(row);submitting.add(id);syncControls();
   void command({action:"sendText",text},row).then(()=>{
     if(queued&&snapshots.get(id)?.sessionId===row.sessionId){queues.set(id,[...(queues.get(id)??[]),text]);}

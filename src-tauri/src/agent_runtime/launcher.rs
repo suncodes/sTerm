@@ -45,6 +45,7 @@ pub(super) fn executable(name: &str) -> Result<PathBuf, String> {
     for dir in dirs {
         let direct = dir.join(format!("{name}.exe"));
         if direct.is_file() { return Ok(direct); }
+        if name == "agy" { continue; }
         let module = if name == "claude" {
             dir.join("node_modules/@anthropic-ai/claude-code/bin/claude.exe")
         } else {
@@ -90,9 +91,8 @@ async fn server(app: &AppHandle, state: &State, cwd: &str) -> Result<(String, St
     Ok((server.endpoint.clone(), server.token_env.clone(), server.token.clone(), server.client.clone()))
 }
 
-pub async fn prepare_arguments(app: &AppHandle, state: &State, tab: u32, generation: u32, agent: &str, cwd: &str, resume: Option<String>, resume_picker: bool, native_args: Vec<String>) -> Result<Launch, String> {
+pub async fn prepare_arguments(app: &AppHandle, state: &State, tab: u32, generation: u32, agent: &str, program: PathBuf, cwd: &str, resume: Option<String>, resume_picker: bool, native_args: Vec<String>) -> Result<Launch, String> {
     if resume.as_ref().is_some_and(|id| id.len() > 100 || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')) { return Err("无效的历史会话 ID".into()); }
-    let program = executable(agent)?;
     let binary = program.clone();
     let version = tokio::task::spawn_blocking(move || Command::new(binary).arg("--version").creation_flags(0x0800_0000).output())
         .await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
@@ -107,7 +107,7 @@ pub async fn prepare_arguments(app: &AppHandle, state: &State, tab: u32, generat
     let mut pending = PendingRuntime { hub: &state.hub, runtime: &runtime, prepared: false };
     let result: Result<Launch, String> = async {
         if agent == "claude" {
-            let address = state.bridge().await?;
+            let address = state.bridge(true).await?;
             let directory = data(app)?.join("claude").join(&runtime);
             fs::create_dir_all(directory.join(".claude-plugin")).map_err(|e| e.to_string())?;
             fs::create_dir_all(directory.join("hooks")).map_err(|e| e.to_string())?;
@@ -120,6 +120,15 @@ pub async fn prepare_arguments(app: &AppHandle, state: &State, tab: u32, generat
             if let Some(resume) = resume { args.extend(["--resume".into(), resume]); }
             args.extend(native_args);
             Ok(Launch { runtime_id: runtime.clone(), program: program.to_string_lossy().into_owned(), args, env: vec![(env_name, token)] })
+        } else if agent == "agy" {
+            let args = super::antigravity::arguments(native_args)?;
+            let address = state.bridge(false).await?;
+            let executable = std::env::current_exe().map_err(|_| "无法确定 sTerm 程序路径")?;
+            state.agy.track(app.clone(), state.hub.clone(), runtime.clone(), None);
+            Ok(Launch { runtime_id: runtime.clone(), program: program.to_string_lossy().into_owned(), args,
+                env:vec![("STERM_AGY_EXECUTABLE".into(), executable.to_string_lossy().into_owned()),
+                    ("STERM_AGY_TITLE_URL".into(), format!("{address}/bridge/{runtime}/agy-title")),
+                    ("STERM_AGY_TITLE_TOKEN".into(), token)] })
         } else {
             let (endpoint, env_name, bearer, client) = server(app, state, cwd).await?;
             let mut args = Vec::new();

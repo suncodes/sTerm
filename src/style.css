@@ -234,6 +234,7 @@ body.resizing * { pointer-events: none; }
 .agent-dot.agent-claude { background: var(--red); }
 .agent-dot.agent-codex { background: var(--accent); }
 .agent-dot.agent-pi { background: #a78bfa; }
+.agent-dot.agent-agy { background: #2dd4bf; }
 .agent-dot.agent-none { background: var(--fg-dim); }
 .ws-new-tab {
   display: inline-flex;
@@ -284,6 +285,7 @@ body.resizing * { pointer-events: none; }
 .agent-claude { color: var(--red); }
 .agent-codex { color: var(--accent); }
 .agent-pi { color: #a78bfa; }
+.agent-agy { color: #2dd4bf; }
 .context-menu .menu-sep { height: 1px; background: rgba(255, 255, 255, 0.08); margin: 4px 8px; }
 
 /* toast 底部倒计时进度条 */

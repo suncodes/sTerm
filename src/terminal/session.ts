@@ -267,7 +267,7 @@ export class TerminalSession {
 
     // shell integration：prompt 前的 OSC 7 报告真实 cwd
     this.term.parser.registerOscHandler(7, (data) => this.handleOscCwd(data));
-    // Codex / Claude 由 TUI 直接报告，支持本地、WSL 与 SSH。
+    // 原生 Agent 由 TUI 直接报告，支持本地、WSL 与 SSH。
     this.term.parser.registerOscHandler(7501, (data) => {
       if (!this.acceptsOutput()) return true;
       if (data === "?") {
@@ -275,6 +275,12 @@ export class TerminalSession {
         return true;
       }
       return this.agentOsc.acceptProgramStatus(data);
+    });
+    // Shell 返回提示符时清理状态，兼容退出时未发送 clear 的 Agent。
+    this.term.parser.registerOscHandler(133, data => {
+      if (data !== "A") return false;
+      if (this.acceptsOutput()) this.markShellPrompt();
+      return true;
     });
     // 直接消费所在终端的状态消息，WSL/SSH 与本地输出共用同一条 PTY 链路。
     this.term.parser.registerOscHandler(777, (data) => {
@@ -473,6 +479,9 @@ export class TerminalSession {
   }
 
   private applyAgentEvent(event: AgentEvent): void {
+    if (!this.isSsh && event.event !== "end" && this.agentState.agent !== event.agent) {
+      this.opts.onAgent(this, event.agent);
+    }
     this.agentState.markAgentEvent(event.agent, event.event);
     this.opts.onAgentEvent?.(this, event);
   }
@@ -505,14 +514,18 @@ export class TerminalSession {
 
   /* ---------- 激活状态 ---------- */
 
-  /** OSC 7: file:///D:/path → 解析为 Windows 路径并上报 */
-  private handleOscCwd(data: string): boolean {
-    if (!this.acceptsOutput()) return true;
-    if (!data.startsWith("file://")) return false;
+  private markShellPrompt(): void {
     const agent = this.agentState.agent;
     if (agent) this.opts.onAgentEvent?.(this, { agent, event: "end" });
     this.agentOsc.shellPrompt();
     this.agentState.markShellPrompt();
+  }
+
+  /** OSC 7: file:///D:/path → 解析为 Windows 路径并上报 */
+  private handleOscCwd(data: string): boolean {
+    if (!this.acceptsOutput()) return true;
+    if (!data.startsWith("file://")) return false;
+    this.markShellPrompt();
     if (this.isSsh) return true;
     const path = cwdFromFileUri(data);
     if (!path) return true; // 远端 POSIX 路径只清理状态，不当作 Windows 工作区。

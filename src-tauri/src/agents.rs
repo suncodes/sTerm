@@ -225,6 +225,8 @@ struct SessionFile {
     session_id: String,
     last_used: u64,
     file: PathBuf,
+    known_cwd: Option<String>,
+    known_title: Option<String>,
 }
 
 struct CachedCwd {
@@ -269,6 +271,8 @@ struct SessionIndex {
     claude: HashMap<String, Vec<SessionFile>>,
     codex: HashMap<String, Vec<SessionFile>>,
     pi: HashMap<String, Vec<SessionFile>>,
+    agy: HashMap<String, Vec<SessionFile>>,
+    agy_stamp: Option<(FileStamp, Option<FileStamp>)>,
     codex_cwds: HashMap<PathBuf, CachedCwd>,
     history: HistoryTitles,
 }
@@ -277,7 +281,7 @@ impl SessionIndex {
     fn new(home: PathBuf) -> Self {
         Self {
             home, refreshed: None,
-            claude: HashMap::new(), codex: HashMap::new(), pi: HashMap::new(),
+            claude: HashMap::new(), codex: HashMap::new(), pi: HashMap::new(), agy: HashMap::new(), agy_stamp: None,
             codex_cwds: HashMap::new(), history: HistoryTitles::default(),
         }
     }
@@ -286,6 +290,7 @@ impl SessionIndex {
         if self.refreshed.is_some_and(|at| at.elapsed() < INDEX_TTL) { return; }
         self.claude = collect_projects(&self.home.join(".claude/projects"), "claude");
         self.pi = collect_projects(&self.home.join(".pi/agent/sessions"), "pi");
+        self.refresh_agy();
 
         let mut files = Vec::new();
         collect_jsonl_recursive(&self.home.join(".codex/sessions"), &mut files, 0);
@@ -298,23 +303,47 @@ impl SessionIndex {
                 .unwrap_or_else(|| CachedCwd { stamp, cwd: head_cwd(&file) });
             if let Some(cwd) = &cached.cwd {
                 self.codex.entry(paths::key(cwd)).or_default().push(SessionFile {
-                    agent: "codex", session_id: id, last_used, file: file.clone(),
+                    agent: "codex", session_id: id, last_used, file: file.clone(), known_cwd:None, known_title:None,
                 });
             }
             self.codex_cwds.insert(file, cached);
         }
-        for sessions in self.claude.values_mut().chain(self.codex.values_mut()).chain(self.pi.values_mut()) {
+        for sessions in self.claude.values_mut().chain(self.codex.values_mut()).chain(self.pi.values_mut()).chain(self.agy.values_mut()) {
             sessions.sort_by(|a, b| b.last_used.cmp(&a.last_used).then_with(|| a.file.cmp(&b.file)));
         }
         self.refreshed = Some(Instant::now());
     }
 
-    fn groups(&self, path: &str) -> [Option<&Vec<SessionFile>>; 3] {
+    /// 摘要数据库及其 WAL 发生变化时才重新查询元数据。
+    fn refresh_agy(&mut self) {
+        let root=self.home.join(".gemini/antigravity-cli");
+        let database=root.join("conversation_summaries.db");
+        let Some(stamp)=FileStamp::read(&database) else { self.agy.clear(); self.agy_stamp=None; return };
+        let stamp=(stamp,FileStamp::read(&root.join("conversation_summaries.db-wal")));
+        if self.agy_stamp.as_ref()==Some(&stamp) { return; }
+        let Some(rows)=crate::agy_history::read(&database) else { return };
+        let mut sessions:HashMap<String,Vec<SessionFile>>=HashMap::new();
+        for row in rows {
+            let file=root.join("brain").join(&row.id).join(".system_generated/logs/transcript.jsonl");
+            for path in row.paths {
+                let cwd=path.to_string_lossy().into_owned();
+                sessions.entry(paths::key(&cwd)).or_default().push(SessionFile {
+                    agent:"agy",session_id:row.id.clone(),last_used:row.last_used,file:file.clone(),
+                    known_cwd:Some(cwd),known_title:row.title.clone(),
+                });
+            }
+        }
+        self.agy=sessions;
+        self.agy_stamp=Some(stamp);
+    }
+
+    fn groups(&self, path: &str) -> [Option<&Vec<SessionFile>>; 4] {
         let normalized = paths::normalize(path);
         [
             self.claude.get(&encode_claude_dir(&normalized).to_lowercase()),
             self.codex.get(&paths::key(&normalized)),
             self.pi.get(&encode_pi_dir(&normalized).to_lowercase()),
+            self.agy.get(&paths::key(&normalized)),
         ]
     }
 
@@ -337,6 +366,7 @@ impl SessionIndex {
             let title = match session.agent {
                 "claude" => claude_jsonl_title(&session.file),
                 "pi" => pi_jsonl_title(&session.file),
+                "agy" => session.known_title.clone(),
                 _ => self.history.titles.get(&session.session_id).cloned(),
             };
             AgentSession {
@@ -348,10 +378,12 @@ impl SessionIndex {
 
     fn imports(&self) -> Vec<ImportCandidate> {
         let mut out: HashMap<String, ImportCandidate> = HashMap::new();
-        for sessions in self.claude.values().chain(self.pi.values()).chain(self.codex.values()) {
+        for sessions in self.claude.values().chain(self.pi.values()).chain(self.codex.values()).chain(self.agy.values()) {
             let Some(session) = sessions.first() else { continue };
             let cwd = if session.agent == "codex" {
                 self.codex_cwds.get(&session.file).and_then(|cached| cached.cwd.clone())
+            } else if session.agent == "agy" {
+                session.known_cwd.clone()
             } else {
                 head_cwd(&session.file).or_else(|| {
                     if session.agent == "claude" {
@@ -391,7 +423,7 @@ fn collect_projects(root: &Path, agent: &'static str) -> HashMap<String, Vec<Ses
                 id
             } else { stem };
             let Some(stamp) = FileStamp::read(&path) else { continue };
-            sessions.push(SessionFile { agent, session_id: id.to_string(), last_used: stamp.last_used(), file: path });
+            sessions.push(SessionFile { agent, session_id:id.to_string(),last_used:stamp.last_used(),file:path,known_cwd:None,known_title:None });
         }
         if !sessions.is_empty() {
             projects.insert(entry.file_name().to_string_lossy().to_lowercase(), sessions);
@@ -430,6 +462,25 @@ pub fn scan_import() -> Vec<ImportCandidate> {
 mod tests {
     use super::*;
     use crate::storage::tests::TempDir;
+
+    #[test]
+    fn agy_summaries_join_workspace_history_and_imports() {
+        let dir=TempDir::new();
+        let cwd=dir.path().join("project");
+        fs::create_dir_all(&cwd).unwrap();
+        let path=cwd.to_string_lossy().into_owned();
+        let id=uuid::Uuid::new_v4().to_string();
+        let mut index=SessionIndex::new(dir.path().to_owned());
+        index.agy.insert(paths::key(&path),vec![SessionFile {agent:"agy",session_id:id.clone(),last_used:42,
+            file:dir.path().join(&id),known_cwd:Some(path.clone()),known_title:Some("Native AGY title".into())}]);
+        assert_eq!(index.flags(&[path.clone()]),vec![true]);
+        let sessions=index.sessions(&path,5);
+        assert_eq!(sessions.len(),1);
+        assert_eq!(sessions[0].agent,"agy");
+        assert_eq!(sessions[0].session_id,id);
+        assert_eq!(sessions[0].title.as_deref(),Some("Native AGY title"));
+        assert_eq!(index.imports()[0].path,paths::normalize(&path));
+    }
 
     fn codex_file(home: &Path, cwd: &str, timestamp: u64) -> (PathBuf, String) {
         let directory = home.join(".codex/sessions/2026/01/01");

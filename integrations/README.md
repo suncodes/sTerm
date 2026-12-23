@@ -1,9 +1,10 @@
 # WSL / Linux / SSH 的 Agent 状态接入
 
-Claude Code 和 Codex 统一使用原生 OSC 7501。它们不再需要 sTerm 状态 Hook，也不需要远端 Python 辅助脚本；直接在 sTerm 的 WSL 或带 PTY 的 SSH 会话中运行即可。
+Claude Code、Codex 和 Antigravity 共用原生 OSC 7501 状态解析。Claude 和 Codex 直接在 sTerm 的 WSL 或带 PTY 的 SSH 会话中运行即可。Antigravity 1.6.2 已通过 Windows 和 WSL x64 实机验证，SSH 需要相应原生 CLI 环境。
 
 - Claude Code 要求 2.1.295 或更新版本；sTerm 会响应其协议能力探测。不要设置 CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1，这会禁用 Claude 的状态探测与报告。
 - Codex 需要支持 OSC 7501；已用 0.166.0 的默认共享后台模式验证。
+- Antigravity 使用 `app=antigravity` 的 OSC 7501 状态事件，Windows sTerm Shell 与受控 WSL bash 默认设置进程级 `AGY_CLI_OSC7501=on`，应用接收实际原生上报。SSH 可在所在环境按原生协议启用该变量。
 - Pi 通过扩展发送 OSC 777，Windows 无控制终端时使用本地事件信箱。飞书完成通知需要 Pi 支持 agent_settled，并在「设置 → 集成」更新扩展后重启 Pi。
 
 ## 从旧版升级
@@ -53,11 +54,11 @@ Codex 可将 app=claude-code 改为 app=codex。每次只执行一行观察；�
 
 上述 OSC 状态接入与 Agent 正文采集是两条链路。正文通过应用自带的 Linux 会话包装采集，不由 `install.py` 安装状态 Hook 实现。
 
-- 当前正文接入仅支持 Windows 与 WSL；SSH 保留原始终端分享和 OSC 状态识别，暂不采集 Agent 正文，也不启动辅助进程。
+- Claude、Codex 和 Antigravity API Key 独立会话的正文接入支持 Windows 与 WSL。SSH 提供原始终端分享和 OSC 状态识别。
 - 更新应用后，在新建的 PowerShell / CMD 标签中通过 `wsl` 进入受控 bash，然后启动 / 恢复 Claude 或 Codex。
 - WSL 使用随包提供的 x64 / ARM64 静态原生辅助程序，需要 bash、可写且可执行的用户目录，以及 Linux CLI 自身依赖；不要求额外安装 Python、Rust 或 GCC。Agent 按实际终端的环境解析与启动，兼容仅在 `.bashrc` 中配置的路径，见 [新环境要求](../docs/agent-mode.md#新环境要求)。
 - CLI 最低版本为 Claude 2.1.287、Codex 0.145.0；根据必需原生能力确定，后续版本不受测试版本白名单限制。依据见 [版本兼容规则](../docs/agent-mode.md#cli-版本兼容规则)。
-- 开启自动接入，以及远程访问或飞书实时进展。正文进入现有网页和飞书链路；WSL 网页在另行允许会话输入后支持发送、停止、审批和问答，复用原生设置能力。默认输入关闭，原始 SSH 终端仍可分享和接管。
+- 开启自动接入，以及远程访问或飞书实时进展。正文进入现有网页和飞书链路。WSL 网页在允许会话输入后支持发送、停止及各 Agent 已验证的交互，Antigravity 独立存档模式的审批与问答通过原始终端处理。默认输入关闭，原始 SSH 终端可分享和接管。
 - 原生进程、配置和模型鉴权留在 Linux 环境。采集端在会话结束时清理自有资源，正文或通道故障不会自动重发用户任务。
 
 使用步骤和边界见 [Agent 模式](../docs/agent-mode.md#wsl-linux-正文)。

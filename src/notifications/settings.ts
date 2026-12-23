@@ -50,7 +50,7 @@ export function renderFeishuSettings(): { page: HTMLElement; dispose: () => void
   const streamProgress = element("input", "settings-switch");
   streamProgress.type = "checkbox";
   const progressRow = element("label", "settings-row settings-toggle-row", "推送 Agent 实时进展");
-  const progressHint = element("p", "feishu-hint", "开启后，目标群成员可看到 Claude Code 和 Codex 的本轮回答。需开启 Agent 自动接入，并为机器人授予「创建与更新卡片」权限。");
+  const progressHint = element("p", "feishu-hint", "开启后，目标群成员可看到已接入的 Claude Code、Codex 和 Antigravity 的本轮回答。需开启 Agent 自动接入，并为机器人授予「创建与更新卡片」权限。");
   progressHint.id = "feishu-progress-hint";
   streamProgress.setAttribute("aria-describedby", progressHint.id);
   progressRow.append(streamProgress);

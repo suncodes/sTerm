@@ -161,7 +161,8 @@ function renderSessions(): void {
     const dot = document.createElement("span");
     dot.className = "status-dot";
     const statusLabel = updateStatusDot(dot, session.agentStatus);
-    tab.title = [session.title, session.agent, statusLabel].filter(Boolean).join(" · ");
+    const agentName = session.agent === "agy" ? "Antigravity" : session.agent;
+    tab.title = [session.title, agentName, statusLabel].filter(Boolean).join(" · ");
     const label = document.createElement("span");
     label.className = "tab-label"; label.textContent = session.title;
     const badge = document.createElement("span");
@@ -179,7 +180,7 @@ function renderSessions(): void {
     const title = document.createElement("strong");
     title.textContent = session.title;
     const detail = document.createElement("small");
-    detail.textContent = [session.agent, statusLabel, session.controller ? "控制中" : session.allowControl ? "可接管" : "只读", session.cwd].filter(Boolean).join(" · ");
+    detail.textContent = [agentName, statusLabel, session.controller ? "控制中" : session.allowControl ? "可接管" : "只读", session.cwd].filter(Boolean).join(" · ");
     row.title = session.title + " · " + detail.textContent;
     description.append(title, detail);
     const mark = document.createElement("span");

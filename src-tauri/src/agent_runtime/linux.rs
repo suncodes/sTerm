@@ -151,7 +151,7 @@ async fn launch(connection: &Arc<Connection>, body: &Value) -> Result<Value, Str
     if !live(connection) { return Err("原终端已关闭或替换".into()); }
     let agent = body["agent"].as_str().ok_or("缺少 Agent")?;
     let args: Vec<String> = serde_json::from_value(body["args"].clone()).map_err(|_| "无效的 Agent 参数")?;
-    if !["claude", "codex"].contains(&agent) || args.len() > 100 || args.iter().any(|arg| arg.len() > 32768 || arg.contains('\0')) { return Err("无效的 Agent 参数".into()); }
+    if !["claude", "codex", "agy"].contains(&agent) || args.len() > 100 || args.iter().any(|arg| arg.len() > 32768 || arg.contains('\0')) { return Err("无效的 Agent 参数".into()); }
     let cwd = body["cwd"].as_str().ok_or("缺少 Linux 工作目录")?;
     let context=body["context"].as_str().ok_or("缺少 WSL 终端启动环境")?;
     let inspected = connection.call("inspect", json!({"agent":agent,"cwd":cwd,"context":context})).await?;
@@ -160,7 +160,9 @@ async fn launch(connection: &Arc<Connection>, body: &Value) -> Result<Value, Str
     let needed = app.state::<crate::remote::RemoteState>().current().is_some() || app.state::<crate::feishu::State>().streams_progress();
     if !shell::enabled(app) || !needed { return Ok(json!({"passthrough":true,"program":program})); }
     let mut options = if agent == "codex" { shell::codex_options(&args, cwd) }
-        else if shell::interactive_claude(&args) { Some(shell::Options { cwd:cwd.into(), tui:args.clone(), ..Default::default() }) } else { None };
+        else if (agent == "claude" && shell::interactive_claude(&args)) || (agent == "agy" && super::antigravity::interactive(&args)) {
+            Some(shell::Options { cwd:cwd.into(), tui:args.clone(), ..Default::default() })
+        } else { None };
     let Some(ref mut options) = options else { return Ok(json!({"passthrough":true,"program":program,"message":"当前参数未接入 Linux Agent 正文模式"})); };
     let version = inspected["version"].as_str().unwrap_or_default();
     if let Err(message) = super::compatibility::check(agent, version) { return Ok(json!({"passthrough":true,"program":program,"message":message})); }
@@ -168,7 +170,7 @@ async fn launch(connection: &Arc<Connection>, body: &Value) -> Result<Value, Str
     let cwd = location["cwd"].as_str().ok_or("缺少 Linux 工作目录")?;
     let ready = connection.ready.lock().unwrap().clone().ok_or("Linux 接入未就绪")?;
     let environment = if connection.environment == "wsl" { format!("wsl:{}:{}", ready["distribution"].as_str().unwrap_or_default(), ready["user"]) } else { connection.environment.clone() };
-    if ["claude","codex"].iter().any(|agent|state.hub.has_live_agent(connection.tab,connection.generation,agent)) { return Err("此终端已有 Agent 会话".into()); }
+    if ["claude","codex","agy"].iter().any(|agent|state.hub.has_live_agent(connection.tab,connection.generation,agent)) { return Err("此终端已有 Agent 会话".into()); }
     if options.resume.as_ref().is_some_and(|id|state.hub.has_environment_session(agent,id,&environment)) { return Err("此会话已在同一环境的另一终端运行".into()); }
     state.hub.retire(connection.tab, connection.generation);
     let (runtime, token) = state.hub.register_remote(agent, connection.tab, connection.generation, cwd.into(), environment, false);
@@ -179,13 +181,19 @@ async fn launch(connection: &Arc<Connection>, body: &Value) -> Result<Value, Str
             let mut arguments = vec!["--plugin-dir".into(), prepared["plugin"].as_str().ok_or("Claude 插件未就绪")?.into()];
             arguments.extend(args);
             (arguments, json!({"STERM_CLAUDE_REMOTE":token}))
+        } else if agent == "agy" {
+            let prepared=connection.call("agy_prepare",json!({"context":context})).await?;
+            let title_command=prepared["titleCommand"].as_str().ok_or("Linux Antigravity 回调未就绪")?;
+            let arguments=super::antigravity::arguments_with_settings(&options.tui,&prepared["settings"],title_command)?;
+            state.agy.track(app.clone(),state.hub.clone(),runtime.clone(),Some(Arc::downgrade(connection)));
+            (arguments,json!({"STERM_AGY_RUNTIME":runtime,"STERM_AGY_TITLE_TOKEN":token}))
         } else {
             let mut current = connection.codex.lock().await;
             if current.is_none() {
                 let bearer = format!("{}{}",uuid::Uuid::new_v4().simple(),uuid::Uuid::new_v4().simple());
                 let backend = connection.call("codex", json!({"program":program,"cwd":cwd,"token":bearer,"context":context,"runtimeId":runtime})).await?;
                 let port = backend["port"].as_u64().and_then(|port|u16::try_from(port).ok()).ok_or("Codex 端口未就绪")?;
-                let endpoint = connection.forward(port).await?;
+                let endpoint = format!("ws://127.0.0.1:{}", connection.forward_port(port, &runtime).await?);
                 let client = Client::connect(&endpoint, &bearer, state.hub.clone()).await?;
                 *current = Some(RemoteCodex { client, endpoint, token:bearer });
             }
@@ -216,7 +224,10 @@ pub(super) async fn request(connection: &Arc<Connection>, message: &Value) -> Re
         let _guard = connection.launch.lock().await;
         let runtime = message["body"]["runtimeId"].as_str().ok_or("缺少运行实例")?;
         if !connection.runtimes.lock().unwrap().iter().any(|owned|owned==runtime) { return Err("运行实例不属于当前终端".into()); }
-        if path == "/started" { state.hub.set_end_capability(runtime); }
+        if path == "/started" {
+            state.hub.set_end_capability(runtime);
+            if let Some(pid)=message["body"]["pid"].as_u64().and_then(|pid|u32::try_from(pid).ok()) { state.agy.started(runtime,pid); }
+        }
         else { state.hub.finish(runtime); connection.retire_runtime(runtime).await; }
         return Ok(json!({"ok":true}));
     }
@@ -230,6 +241,11 @@ pub(super) async fn request(connection: &Arc<Connection>, message: &Value) -> Re
         return Ok(state.hub.wait_interaction(runtime, parts[3]).await);
     }
     match parts[2] {
+        "agy-title" => {
+            let status:super::antigravity::TitleStatus=serde_json::from_value(message["body"].clone()).map_err(|_|"无效 Linux Antigravity 身份回调")?;
+            state.agy.report(&state.hub,runtime,status).map_err(|_|"Linux Antigravity 会话身份已变化")?;
+            Ok(json!({"ok":true}))
+        }
         "identity" => Ok(json!({"sessionId":state.hub.snapshot(runtime,false)?.session_id})),
         "poll" => Ok(json!({"commands":state.hub.bridge_commands(runtime)})),
         "claim" => {

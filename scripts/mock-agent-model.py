@@ -2,10 +2,17 @@ import os,sys,json,pathlib,threading,time,subprocess,uuid,gzip,zlib,traceback,re
 from http.server import ThreadingHTTPServer,BaseHTTPRequestHandler
 sys.stdout.reconfigure(encoding="utf-8")
 ROOT=pathlib.Path(sys.argv[1]).resolve()
-REQUESTS=[];HOLD=threading.Event();ATTEMPTS={}
+REQUESTS=[];HOLD=threading.Event();ATTEMPTS={};AGY_TOOLS=set();FEISHU_EVENTS=[];FEISHU_FAIL_CREATE=False
 class Handler(BaseHTTPRequestHandler):
  def log_message(self,*args):pass
+ def do_CONNECT(self):self.send_error(403)
  def do_GET(self):
+  if self.path.startswith(("http://","https://")):self.send_error(403);return
+  if self.path=="/feishu-probe":return self.reply({"events":FEISHU_EVENTS})
+  if self.path=="/feishu-probe/fail-create":
+   global FEISHU_FAIL_CREATE
+   FEISHU_FAIL_CREATE=True
+   return self.reply({"code":0})
   if self.path=="/shutdown":threading.Thread(target=self.server.shutdown,daemon=True).start()
   if self.path=="/hold/release":HOLD.set()
   if self.path=="/hold/reset":HOLD.clear()
@@ -13,12 +20,16 @@ class Handler(BaseHTTPRequestHandler):
  def reply(self,value):
   raw=json.dumps(value).encode();self.send_response(getattr(self,"reply_status",200));self.send_header("Content-Type","application/json");self.send_header("Content-Length",str(len(raw)));self.end_headers();self.wfile.write(raw)
  def do_POST(self):
+  if self.path.startswith(("http://","https://")):self.send_error(403);return
   raw=self.rfile.read(int(self.headers.get("Content-Length","0")))
   if self.headers.get("Content-Encoding")=="gzip":raw=gzip.decompress(raw)
   elif self.headers.get("Content-Encoding")=="deflate":raw=zlib.decompress(raw)
   body=json.loads(raw)
+  if self.path.startswith(("/open-apis/", "/callback/ws/endpoint")):return self.feishu(body)
   REQUESTS.append(body)
   (ROOT/"mock-requests.json").write_text(json.dumps(REQUESTS,ensure_ascii=False,indent=2),encoding="utf8")
+  if ":countTokens" in self.path:return self.reply({"totalTokens":25})
+  if "generatecontent" in self.path.lower():return self.antigravity(body)
   # 仅本地模拟网络错误，不连接任何实际网关。
   serialized=json.dumps(body)
   retry=re.findall(r"RETRY_[A-Z]+|FAIL_[A-Z]+",serialized)
@@ -35,6 +46,52 @@ class Handler(BaseHTTPRequestHandler):
   if "/count_tokens" in self.path:return self.reply({"input_tokens":25})
   if "/messages" in self.path:return self.claude(body)
   return self.codex(body)
+ def feishu(self,body):
+  global FEISHU_FAIL_CREATE
+  result={"code":0}
+  if self.path.endswith("/tenant_access_token/internal"):
+   return self.reply({"code":0,"tenant_access_token":"fixture-token","expire":7200})
+  if self.path=="/callback/ws/endpoint":return self.reply({"code":99990001})
+  if self.path=="/open-apis/cardkit/v1/cards":
+   if FEISHU_FAIL_CREATE:
+    FEISHU_FAIL_CREATE=False
+    result["code"]=99990001
+   else:result["data"]={"card_id":str(10000+len(FEISHU_EVENTS))}
+  elif self.path.startswith("/open-apis/im/v1/messages"):
+   result["data"]={"message_id":"om_fixture_"+str(len(FEISHU_EVENTS)),"thread_id":"omt_fixture"}
+  FEISHU_EVENTS.append({"path":self.path,"method":self.command,"body":body,"code":result["code"],"data":result.get("data",{})})
+  return self.reply(result)
+ def do_PUT(self):
+  if not self.path.startswith("/open-apis/cardkit/v1/cards/"):self.send_error(404);return
+  self.feishu(json.loads(self.rfile.read(int(self.headers.get("Content-Length","0")))))
+ do_PATCH=do_PUT
+ def antigravity(self,body):
+  prompt=""
+  for content in reversed(body.get("contents",[])):
+   if content.get("role")=="user":
+    prompt=" ".join(part.get("text","") for part in content.get("parts",[]));break
+  parts=[{"text":"STERM_AGY_REPLY"}]
+  # 标题生成也使用 Gemini 端点，只有当前主回合的原生工具请求需要模拟交互。
+  tools={decl.get("name") for group in body.get("tools",[]) for decl in group.get("functionDeclarations",[])}
+  for marker,filename in (("STERM_AGY_PERMISSION_ALLOW","agy-permission-allowed.txt"),("STERM_AGY_PERMISSION","agy-permission.txt")):
+   if marker in prompt and "write_file" in tools and marker not in AGY_TOOLS:
+    AGY_TOOLS.add(marker)
+    parts=[{"functionCall":{"name":"write_file","args":{"Path":str(ROOT/"workspace"/filename),"Content":"isolated fixture"}}}]
+    break
+  if "STERM_AGY_QUESTION" in prompt and "ask_question" in tools and "question" not in AGY_TOOLS:
+   AGY_TOOLS.add("question")
+   parts=[{"functionCall":{"name":"ask_question","args":{"questions":[{"question":"Choose color","options":["Blue","Green"]}]}}}]
+  value={"candidates":[{"content":{"role":"model","parts":parts},"index":0,"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":25,"candidatesTokenCount":5,"totalTokenCount":30}}
+  if "streamgeneratecontent" not in self.path.lower():return self.reply(value)
+  self.send_response(200);self.send_header("Content-Type","text/event-stream");self.send_header("Connection","close");self.end_headers()
+  delay=.5
+  if tools:
+   if "STERM_AGY_FEISHU_FAST" in prompt:delay=.02
+   elif "STERM_AGY_FEISHU_SLOW" in prompt:delay=3
+   elif "STERM_AGY_STOP_HOLD" in prompt:delay=5
+  time.sleep(delay)
+  try:self.wfile.write(("data: "+json.dumps(value)+"\n\n").encode());self.wfile.flush()
+  except (BrokenPipeError,ConnectionResetError,ConnectionAbortedError):pass
  def claude(self,body):
   messages=body.get("messages",[]);last=-1;text=""
   for i,m in enumerate(messages):
@@ -126,6 +183,6 @@ class Handler(BaseHTTPRequestHandler):
   except (BrokenPipeError,ConnectionResetError,ConnectionAbortedError):pass
 server=ThreadingHTTPServer(("127.0.0.1",0),Handler);server.daemon_threads=True
 endpoint=f"http://127.0.0.1:{server.server_port}"
-(ROOT/"mock-endpoint.json").write_text(json.dumps({"endpoint":endpoint}),encoding="utf8")
+(ROOT/"mock-endpoint.json").write_text(json.dumps({"endpoint":endpoint,"pid":os.getpid()}),encoding="utf8")
 print(endpoint,flush=True)
 server.serve_forever()

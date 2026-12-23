@@ -41,12 +41,16 @@ pub struct AgentTurn {
 }
 
 impl AgentTurn {
+    pub fn is_agent(&self, agent: &str) -> bool { self.agent == agent }
+
     /// 输入能力跟随当前状态；只有明确的本轮完成才产生一次通知。
     pub fn report(&mut self, agent: &str, event: AgentEvent) -> bool {
         if self.agent != agent || matches!(event, AgentEvent::Start) {
             *self = Self { agent: agent.to_owned(), ..Self::default() };
         }
         match event {
+            // AGY 的标题更新会重复报告 idle，不能重新开放正在提交的输入。
+            AgentEvent::Ready if agent == "agy" && matches!(self.input, InputState::Submitting) => {},
             AgentEvent::Start | AgentEvent::Ready => self.input = InputState::Available,
             AgentEvent::Prompt => {
                 self.started = true;
@@ -84,7 +88,7 @@ impl AgentTurn {
             return Err("此终端当前仅支持单行续问，请在远程终端发送多行内容");
         }
         let codex = self.agent == "codex";
-        let data = if codex && paste {
+        let data = if matches!(self.agent.as_str(), "codex" | "agy") && paste {
             // 每行单独粘贴，段间使用明确的 Alt+Enter 换行，兼容 Windows 的逐键输入。
             text.split('\n').map(|line| format!("\x1b[200~{line}\x1b[201~")).collect::<Vec<_>>().join("\x1b\r")
         } else {
@@ -122,7 +126,7 @@ mod tests {
 
     #[test]
     fn explicit_readiness_allows_input_without_a_previous_completed_task() {
-        for agent in ["codex", "claude", "pi"] {
+        for agent in ["codex", "claude", "pi", "agy"] {
             for event in [AgentEvent::Start, AgentEvent::Ready, AgentEvent::Complete] {
                 let mut turn = AgentTurn::default();
                 assert!(turn.take_input("继续", true).is_err());
@@ -135,23 +139,25 @@ mod tests {
 
     #[test]
     fn completion_notifications_are_independent_of_input_availability() {
-        let mut turn = AgentTurn::default();
-        assert!(!turn.report("codex", AgentEvent::Ready));
-        assert!(!turn.report("codex", AgentEvent::Prompt));
-        assert!(!turn.report("codex", AgentEvent::Ready));
-        assert!(turn.report("codex", AgentEvent::Complete));
-        assert!(!turn.report("codex", AgentEvent::Complete));
-        assert!(turn.take_input("继续", true).is_ok());
-        assert!(!turn.report("codex", AgentEvent::Complete));
-        assert!(turn.take_input("重复", true).unwrap_err().contains("提交"));
-        turn.report("codex", AgentEvent::Prompt);
-        assert!(turn.report("codex", AgentEvent::Complete));
-        assert!(turn.take_input("下一轮", true).is_ok());
+        for agent in ["codex", "agy"] {
+            let mut turn = AgentTurn::default();
+            assert!(!turn.report(agent, AgentEvent::Ready));
+            assert!(!turn.report(agent, AgentEvent::Prompt));
+            assert!(!turn.report(agent, AgentEvent::Ready));
+            assert!(turn.report(agent, AgentEvent::Complete));
+            assert!(!turn.report(agent, AgentEvent::Complete));
+            assert!(turn.take_input("继续", true).is_ok());
+            assert!(!turn.report(agent, AgentEvent::Complete));
+            assert!(turn.take_input("重复", true).unwrap_err().contains("提交"));
+            turn.report(agent, AgentEvent::Prompt);
+            assert!(turn.report(agent, AgentEvent::Complete));
+            assert!(turn.take_input("下一轮", true).is_ok());
+        }
     }
 
     #[test]
     fn rejects_running_blocked_and_unavailable_states_until_current_state_changes() {
-        for agent in ["codex", "claude", "pi"] {
+        for agent in ["codex", "claude", "pi", "agy"] {
             let mut turn = AgentTurn::default();
             turn.report(agent, AgentEvent::Prompt);
             assert!(turn.take_input("继续", true).unwrap_err().contains("运行"));
@@ -184,20 +190,27 @@ mod tests {
     }
 
     #[test]
-    fn codex_preserves_paragraphs_and_separates_submission_from_paste() {
-        for agent in ["codex", "claude", "pi"] {
+    fn native_agent_paste_preserves_paragraphs() {
+        for agent in ["codex", "claude", "pi", "agy"] {
             let mut turn = AgentTurn::default();
             turn.report(agent, AgentEvent::Prompt);
             assert!(turn.report(agent, AgentEvent::Complete));
             let input = turn.take_input("第一段\n\n第三段", true).unwrap();
-            let (expected, delay) = if agent == "codex" {
-                ("\x1b[200~第一段\x1b[201~\x1b\r\x1b[200~\x1b[201~\x1b\r\x1b[200~第三段\x1b[201~", Duration::from_millis(300))
+            let expected = if matches!(agent, "codex" | "agy") {
+                "\x1b[200~第一段\x1b[201~\x1b\r\x1b[200~\x1b[201~\x1b\r\x1b[200~第三段\x1b[201~"
             } else {
-                ("\x1b[200~第一段\r\r第三段\x1b[201~", Duration::ZERO)
+                "\x1b[200~第一段\r\r第三段\x1b[201~"
             };
+            let delay = if agent == "codex" { Duration::from_millis(300) } else { Duration::ZERO };
             assert_eq!(input.data, expected, "{agent}");
             assert_eq!(input.submit_delay, delay, "{agent}");
             assert!(turn.take_input("重复", true).is_err());
+            if agent == "agy" {
+                turn.report(agent, AgentEvent::Ready);
+                assert!(turn.take_input("重复", true).is_err());
+                turn.report(agent, AgentEvent::Prompt);
+                turn.report(agent, AgentEvent::Complete);
+            }
             turn.report(agent, AgentEvent::Ready);
             assert!(turn.take_input("多\n行", false).is_err());
             assert_eq!(turn.take_input("单行", false).unwrap().data, "单行");

@@ -3,9 +3,11 @@ use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     env,
+    io::Read,
     os::unix::process::{CommandExt, ExitStatusExt},
     path::PathBuf,
     process::{Command, Stdio},
+    time::Duration,
 };
 
 pub fn environment(value: &Value) -> Result<BTreeMap<String, String>> {
@@ -31,7 +33,7 @@ pub fn environment(value: &Value) -> Result<BTreeMap<String, String>> {
 }
 
 pub fn program(agent: &str) -> Result<PathBuf> {
-    if !["claude", "codex"].contains(&agent) {
+    if !["claude", "codex", "agy"].contains(&agent) {
         return Err("不支持的 Agent".into());
     }
     let mut candidates: Vec<_> = env::split_paths(&env::var_os("PATH").unwrap_or_default())
@@ -59,6 +61,26 @@ pub fn program(agent: &str) -> Result<PathBuf> {
         })
         .and_then(|path| std::path::absolute(path).ok())
         .ok_or_else(|| format!("当前终端中未找到 Linux 原生 {agent}"))
+}
+
+pub fn agy_title() {
+    let mut bytes=Vec::new();
+    if std::io::stdin().take(64*1024+1).read_to_end(&mut bytes).is_err() || bytes.len()>64*1024 { return; }
+    let Ok(value)=serde_json::from_slice::<Value>(&bytes) else { return; };
+    let field=|name:&str| value[name].as_str().unwrap_or_default();
+    let revision = env::var_os("HOME").and_then(|home| crate::agy_transcript::revision(
+        &PathBuf::from(home).join(".gemini/antigravity-cli"), field("conversation_id"), field("transcript_path")));
+    let status=json!({"conversation_id":field("conversation_id"),"conversation_title":field("conversation_title"),
+        "cwd":field("cwd"),"agent_state":field("agent_state"),
+        "transcript_revision":revision,
+        "model":{"display_name":value["model"]["display_name"].as_str(),"id":value["model"]["id"].as_str()}});
+    if let (Ok(address),Ok(token),Ok(runtime))=(env::var("STERM_LINUX_BRIDGE"),env::var("STERM_AGY_TITLE_TOKEN"),env::var("STERM_AGY_RUNTIME")) {
+        if runtime.len()==36 && runtime.bytes().all(|byte|byte.is_ascii_hexdigit()||byte==b'-') {
+            let _=http::call_with_timeout(&address,&token,&format!("/bridge/{runtime}/agy-title"),status,Duration::from_secs(2));
+        }
+    }
+    let title=field("conversation_title");
+    println!("{}",if title.is_empty(){"Antigravity"}else{title});
 }
 
 pub fn run(agent: &str, arguments: &[String]) -> Result<i32> {

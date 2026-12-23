@@ -40,15 +40,17 @@ test("overlay tracks title, active tab and closed tabs by stable session id", ()
     { id: 1, title: "A", agentState: { agent: "claude", status: "running" } },
     { id: 2, title: "B", agentState: { agent: "codex", status: "idle" } },
     { id: 3, title: "C", agentState: { agent: "pi", status: "idle" } },
+    { id: 4, title: "D", agentState: { agent: "agy", status: "running" } },
   ];
   const before = collectAgentSessions(sessions, 2);
   sessions[1].title = "保存后的工作区名称";
   const after = collectAgentSessions(sessions, 1);
-  assert.deepEqual(after.map(s => s.active), [true, false, false]);
+  assert.deepEqual(after.map(s => s.active), [true, false, false, false]);
   assert.equal(after[1].title, "保存后的工作区名称");
   assert.equal(before[1].title, "B");
   sessions.splice(0, 1);
-  assert.deepEqual(collectAgentSessions(sessions, 2).map(s => s.id), [2, 3]);
+  assert.equal(after[3].agent, "agy");
+  assert.deepEqual(collectAgentSessions(sessions, 2).map(s => s.id), [2, 3, 4]);
   assert.deepEqual(collectAgentSessions([], undefined), []);
 });
 

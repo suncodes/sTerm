@@ -49,7 +49,7 @@ function renderItem(item: AgentItem, row: AgentSession, identity: boolean): HTML
     label.setAttribute("aria-label",[title.textContent,preview,semanticState].filter(Boolean).join(" · "));
     if (detail) { const arrow = document.createElement("span"); arrow.className = "process-chevron"; arrow.textContent = "›"; arrow.setAttribute("aria-hidden", "true"); label.append(arrow); }
   } else {
-    label.textContent = item.kind === "user" ? "你" : item.kind === "assistant" ? item.agentId ? "子 Agent · " + (row.tasks?.find(task => task.id === item.agentId)?.title || item.agentId) : row.agent === "claude" ? "Claude Code" : "Codex" : item.title;
+    label.textContent = item.kind === "user" ? "你" : item.kind === "assistant" ? item.agentId ? "子 Agent · " + (row.tasks?.find(task => task.id === item.agentId)?.title || item.agentId) : ({ claude: "Claude Code", codex: "Codex", agy: "Antigravity" })[row.agent] : item.title;
     label.hidden = item.kind === "assistant" && !identity;
   }
   card.append(label);

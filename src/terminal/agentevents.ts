@@ -11,7 +11,7 @@ export interface AgentOscEvent extends AgentEvent {
   session: string;
 }
 
-type NativeAgent = "codex" | "claude";
+type NativeAgent = "codex" | "claude" | "agy";
 type ProgramState = "idle" | "working" | "done" | "blocked" | "error" | "clear";
 interface ProgramStatus {
   agent: NativeAgent | null;
@@ -24,7 +24,7 @@ const PROGRAM_STATES = new Set(["idle", "working", "done", "blocked", "error", "
 const PROGRAM_EVENTS: Record<ProgramState, AgentEventKind> = {
   idle: "ready", working: "prompt", done: "complete", blocked: "blocked", error: "error", clear: "end",
 };
-// 最小能力响应；Claude 收到响应后才会发送 OSC 7501 状态。
+// OSC 7501 能力查询的最小响应。
 export const PROGRAM_STATUS_RESPONSE = "\x1b]7501;?\x1b\\";
 
 /** OSC 7501 字段无固定顺序；附加说明不参与状态判断，也不展示其内容。 */
@@ -41,7 +41,8 @@ export function parseProgramStatus(data: string): ProgramStatus | null {
   const state = fields.get("state") ?? "";
   if (!PROGRAM_STATES.has(state)) return null;
   const app = fields.get("app");
-  const agent = app === "codex" ? "codex" : app === "claude-code" ? "claude" : null;
+  const agent = app === "codex" ? "codex" : app === "claude-code" ? "claude"
+    : app === "antigravity" ? "agy" : null;
   if ((app !== undefined && !agent) || (state !== "clear" && !agent)) return null;
   const id = fields.get("id") ?? null;
   if (id !== null && (id.length > 128 || !/^[A-Za-z0-9_+.-]{1,32}(\/[A-Za-z0-9_+.-]{1,32}){0,7}$/.test(id))) return null;
@@ -108,13 +109,13 @@ export class AgentOscChannel {
     return true;
   }
 
-  /** Codex 与 Claude 共用主会话状态；带 id 的后台任务不覆盖或清除主会话。 */
+  /** 原生 Agent 共用主会话状态；带 id 的后台任务不覆盖或清除主会话。 */
   acceptProgramStatus(data: string): boolean {
     const report = parseProgramStatus(data);
     if (!report) return false;
     if (report.id !== null) return true;
-    const currentAgent = this.current === "native:codex" ? "codex"
-      : this.current === "native:claude" ? "claude" : null;
+    const currentAgent = this.current?.startsWith("native:")
+      ? this.current.slice("native:".length) as NativeAgent : null;
     const agent = report.agent ?? currentAgent;
     if (!agent) return true;
     if (report.state === "clear") {

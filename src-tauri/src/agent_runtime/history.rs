@@ -11,6 +11,8 @@ pub(super) const PAGE_SIZE: usize = 60;
 pub(super) enum Source {
     Codex(Weak<Client>),
     Claude(Arc<Transcript>),
+    Agy(Arc<super::antigravity::Client>),
+    AgyTranscript(Arc<super::antigravity_transcript::Transcript>),
 }
 
 pub(super) struct Access {
@@ -36,6 +38,8 @@ impl Access {
             }
             Source::Claude(transcript) => tokio::task::spawn_blocking(move || transcript.page(before.as_ref(), cursor.as_deref(), limit))
                 .await.map_err(|_| "Claude 存档读取失败")??,
+            Source::Agy(client) => client.history_page(session, before.as_ref().map(|item| item.id.as_str()), cursor.as_deref(), limit).await?,
+            Source::AgyTranscript(transcript) => transcript.history_page(session, before.as_ref().map(|item| item.id.as_str()), cursor.as_deref(), limit).await?,
         };
         for item in &mut items {
             if item.text.len() > 64 * 1024 { item.text = clipped(&item.text, 64 * 1024); }

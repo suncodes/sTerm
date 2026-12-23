@@ -7,10 +7,11 @@ use tokio::sync::Notify;
 
 pub struct Bridge {
     pub address: String,
+    pub(super) claude_expiry_started: bool,
     shutdown: Arc<Notify>,
 }
 
-fn allowed(hub: &SharedHub, id: &str, headers: &HeaderMap, peer: SocketAddr) -> bool {
+pub(super) fn allowed(hub: &SharedHub, id: &str, headers: &HeaderMap, peer: SocketAddr) -> bool {
     peer.ip().is_loopback() && headers.get("origin").is_none() &&
         headers.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "))
             .is_some_and(|token| hub.authorize(id, token))
@@ -48,18 +49,19 @@ async fn wait_interaction(State(hub): State<SharedHub>, Path((id, request)): Pat
 }
 
 impl Bridge {
-    pub async fn start(hub: SharedHub) -> Result<Self, String> {
+    pub async fn start(hub: SharedHub, agy: super::antigravity::AgyState) -> Result<Self, String> {
         let listener = tokio::net::TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await.map_err(|e| e.to_string())?;
         let address = format!("http://127.0.0.1:{}", listener.local_addr().map_err(|e| e.to_string())?.port());
         let shutdown = Arc::new(Notify::new());
         let done = shutdown.clone();
         let router = Router::new().route("/bridge/{id}/identity",get(identity)).route("/bridge/{id}/poll", get(poll)).route("/bridge/{id}/event", post(event)).route("/bridge/{id}/claim", post(claim)).route("/bridge/{id}/wait/{request}", get(wait_interaction))
-            .layer(DefaultBodyLimit::max(1024 * 1024)).with_state(hub);
+            .layer(DefaultBodyLimit::max(1024 * 1024)).with_state(hub.clone())
+            .merge(super::antigravity::routes(hub, agy));
         tokio::spawn(async move {
             let _ = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
                 .with_graceful_shutdown(async move { done.notified().await }).await;
         });
-        Ok(Self { address, shutdown })
+        Ok(Self { address, shutdown, claude_expiry_started: false })
     }
 }
 impl Drop for Bridge { fn drop(&mut self) { self.shutdown.notify_one(); } }

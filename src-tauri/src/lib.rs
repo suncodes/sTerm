@@ -1,7 +1,10 @@
 mod agent_turn;
 mod agent_runtime;
+
+pub fn agy_title_callback() { agent_runtime::agy_title_callback(); }
 mod app_dirs;
 mod agents;
+mod agy_history;
 mod console;
 mod diagnostics;
 mod events;
@@ -130,9 +133,10 @@ struct ShellIntegrationStatus {
 
 #[derive(Serialize)]
 struct AgentIntegrationStatus {
-    /// Claude Code 与 Codex 使用内置 OSC 7501 协议，不需要写入用户配置。
+    /// Claude Code、Codex 与 Antigravity 使用内置 OSC 7501 协议，不需要写入用户配置。
     claude: &'static str,
     codex: &'static str,
+    agy: &'static str,
     /// Pi 扩展的实际安装状态：installed / needs_update / not_installed / not_detected。
     pi: &'static str,
 }
@@ -323,6 +327,7 @@ fn agent_integration_status_impl() -> Result<AgentIntegrationStatus, String> {
     Ok(AgentIntegrationStatus {
         claude: "native",
         codex: "native",
+        agy: "native",
         pi: pi_integration_status(pi_dir.as_deref())?,
     })
 }

@@ -4,10 +4,10 @@ import { createRequire } from "node:module";
 import { build } from "esbuild";
 
 const bundle = await build({
-  stdin: { contents: 'export * from "./src/terminal/agentevents"; export * from "./src/terminal/agentstate"; export * from "./src/terminal/input";', resolveDir: process.cwd() },
+  stdin: { contents: 'export * from "./src/terminal/agentevents"; export * from "./src/terminal/agentstate"; export * from "./src/terminal/input"; export * from "./src/terminal/detect";', resolveDir: process.cwd() },
   bundle: true, write: false, format: "esm", platform: "node",
 });
-const { AgentOscChannel, parseAgentOsc, parseAgentKind, parseProgramStatus, AgentState, onTerminalData } = await import(
+const { AgentOscChannel, parseAgentOsc, parseAgentKind, parseProgramStatus, AgentState, onTerminalData, extractAgent } = await import(
   "data:text/javascript;base64," + Buffer.from(bundle.outputFiles[0].contents).toString("base64")
 );
 
@@ -29,7 +29,7 @@ test("terminal focus and device replies preserve input availability while real i
 
 globalThis.window = { setInterval: () => 1, clearInterval: () => {} };
 const frame = (agent, event, session = "session-1") => "sterm;v=1;agent=" + agent + ";event=" + event + ";session=" + session;
-const native = (agent, state, extra = "") => "state=" + state + ":app=" + (agent === "claude" ? "claude-code" : agent) + extra;
+const native = (agent, state, extra = "") => "state=" + state + ":app=" + ({ claude: "claude-code", agy: "antigravity" }[agent] ?? agent) + extra;
 const setup = () => {
   const changes = [];
   const state = new AgentState(() => changes.push([state.agent, state.status]));
@@ -37,7 +37,7 @@ const setup = () => {
   return { state, channel, changes };
 };
 
-for (const agent of ["codex", "claude"]) {
+for (const agent of ["codex", "claude", "agy"]) {
   test(agent + " native lifecycle needs no hooks", () => {
     const { state, channel, changes } = setup();
     for (const value of ["idle", "working", "done"]) {
@@ -62,6 +62,62 @@ for (const agent of ["codex", "claude"]) {
     state.dispose();
   });
 }
+
+test("Antigravity interactive commands are distinguished from utility and print modes", () => {
+  for (const line of [
+    "agy", "agy.exe", '"D:/Programs/Antigravity CLI/agy.exe" --resume 1234',
+    "& 'C:\\Users\\Example\\bin\\agy.exe' -c", "cd project && agy -r 1234",
+    "agy --no-server --model gemini-4-neon --mode plan", "agy --server --continue",
+    'agy -i "server; --help"', 'agy --model server --settings \'{"sharedServer":"off"}\'',
+    'agy --settings="server" --effort low', "agy --remote-control", "agy --project agents",
+  ]) assert.equal(extractAgent(line), "agy", line);
+  for (const line of [
+    "agy --help", "agy -h", "agy --version", "agy -p test", "agy --print=test",
+    "agy --prompt test", "agy --hub", "agy login", "agy logout", "agy acp",
+    "agy server start", "agy --model gemini server status", "agy models", "agy agentview",
+    "agy conversations list", "agy plugins list", "agy mcp list", "agy remote-control status",
+    'agy --settings \'{"title":{"command":"one; two"}}\' server status',
+    'echo "not an invocation; agy"',
+  ]) assert.equal(extractAgent(line), null, line);
+  assert.equal(extractAgent("cd project && codex resume 1234"), "codex");
+  assert.equal(extractAgent("agy --version; claude"), "claude");
+  assert.equal(extractAgent("pi"), "pi");
+});
+
+test("Antigravity native reports, background tasks and shell return stay isolated", () => {
+  const delivered = [];
+  const { state, channel } = setup();
+  const other = setup();
+  const capture = new AgentOscChannel(event => delivered.push([event.agent, event.event]));
+  const reports = [
+    "state=blocked:kind=auth:app=antigravity:msg=U2lnbiBpbiByZXF1aXJlZA==",
+    "state=idle:app=antigravity",
+    "state=working:app=antigravity",
+    "state=done:app=antigravity:id=background/task-1",
+    "state=done:app=antigravity:msg=U1RFUk1fQUdZX1BST0JFX1JFUExZ",
+    "state=done:app=antigravity:title=U1RFUk1fQUdZX1BST0JFX1JFUExZ:msg=U1RFUk1fQUdZX1BST0JFX1JFUExZ",
+    "state=idle:app=antigravity:title=U1RFUk1fQUdZX1BST0JFX1JFUExZ",
+  ];
+  other.channel.acceptProgramStatus(native("claude", "working"));
+  for (const report of reports) {
+    assert.equal(channel.acceptProgramStatus(report), true);
+    capture.acceptProgramStatus(report);
+  }
+  assert.deepEqual(delivered, [["agy", "blocked"], ["agy", "ready"], ["agy", "prompt"], ["agy", "complete"], ["agy", "complete"], ["agy", "ready"]]);
+  assert.equal(state.agent, "agy");
+  assert.equal(state.status, "idle");
+  channel.shellPrompt();
+  state.markShellPrompt();
+  assert.equal(channel.hasControl, false);
+  assert.equal(state.status, "none");
+  assert.equal(other.state.status, "running");
+  channel.acceptProgramStatus(native("agy", "idle"));
+  channel.acceptProgramStatus(native("codex", "working"));
+  channel.acceptProgramStatus(native("agy", "clear"));
+  assert.equal(state.agent, "codex");
+  assert.equal(state.status, "running");
+  state.dispose(); other.state.dispose();
+});
 
 test("Pi extension retains its lifecycle and delayed-session filtering", () => {
   const { state, channel, changes } = setup();

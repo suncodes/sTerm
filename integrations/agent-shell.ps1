@@ -4,8 +4,13 @@ function Invoke-sTermAgent {
     param([string]$Kind, [object[]]$NativeArguments)
     $requestHeaders = @{ Authorization = "Bearer " + $env:STERM_SHELL_TOKEN }
     $arguments = @($NativeArguments | ForEach-Object { [string]$_ })
+    $request = @{agent=$Kind;cwd=$ExecutionContext.SessionState.Path.CurrentLocation.ToString();args=$arguments}
+    if ($Kind -eq "agy") {
+        $native = Get-Command agy.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1
+        $request.program = $native.Source
+    }
     try {
-        $launch = Invoke-RestMethod -Uri ($env:STERM_SHELL_BRIDGE + "/launch") -Method Post -Headers $requestHeaders -ContentType "application/json; charset=utf-8" -Body (@{agent=$Kind;cwd=$ExecutionContext.SessionState.Path.CurrentLocation.ToString();args=$arguments} | ConvertTo-Json -Compress) -TimeoutSec 45 -ErrorAction Stop
+        $launch = Invoke-RestMethod -Uri ($env:STERM_SHELL_BRIDGE + "/launch") -Method Post -Headers $requestHeaders -ContentType "application/json; charset=utf-8" -Body ($request | ConvertTo-Json -Compress) -TimeoutSec 45 -ErrorAction Stop
     } catch {
         $global:LASTEXITCODE = 1
         throw
@@ -77,5 +82,15 @@ if ($Agent -eq "wsl") {
 } else {
     function global:claude { Invoke-sTermAgent -Kind "claude" -NativeArguments $args }
     function global:codex { Invoke-sTermAgent -Kind "codex" -NativeArguments $args }
+    function global:agy { Invoke-sTermAgent -Kind "agy" -NativeArguments $args }
     function global:wsl { Invoke-sTermWsl -NativeArguments $args }
+    # AGY 退出到 Shell 时可能没有 OSC 7501 clear；使用当前会话的提示符标记收尾。
+    if (-not (Get-Variable -Name __sterm_shell_prompt -Scope Global -ErrorAction SilentlyContinue)) {
+        $global:__sterm_shell_prompt = $function:prompt
+        function global:prompt {
+            $result = & $global:__sterm_shell_prompt
+            [Console]::Write("$([char]27)]133;A$([char]7)")
+            $result
+        }
+    }
 }

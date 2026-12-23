@@ -1,17 +1,22 @@
-param([string]$ChromePath, [string]$Python="python", [switch]$KeepArtifacts, [switch]$FocusInteractions, [switch]$BackgroundOnly, [switch]$SafetyOnly, [switch]$AccessOnly, [switch]$SessionsOnly)
+param([string]$ChromePath, [string]$Python="python", [switch]$KeepArtifacts, [switch]$FocusInteractions, [switch]$BackgroundOnly, [switch]$SafetyOnly, [switch]$AccessOnly, [switch]$SessionsOnly, [switch]$AntigravityOnly, [switch]$AntigravityFeishuOnly, [int]$FeishuRelayPort=0, [switch]$AntigravityWslOnly, [string]$WslDistribution="Ubuntu-24.04", [string]$WslNativeTestRoot)
 $ErrorActionPreference="Stop"
+if($AntigravityFeishuOnly -or $AntigravityWslOnly){$AntigravityOnly=$true}
 if($PSVersionTable.PSVersion.Major -lt 7){throw "请使用 PowerShell 7 (pwsh) 运行隔离验证。"}
 $workspace=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot ".."))
-if(([IO.Path]::GetPathRoot($workspace)).StartsWith("C:\",[StringComparison]::OrdinalIgnoreCase)){throw "独立验证需要非 C 盘工作区。"}
-if(-not $ChromePath){
+$volume=& node -e "const fs=require('fs'); process.stdout.write(fs.statSync(process.argv[1]).dev===fs.statSync('C:/').dev?'same':'different')" $workspace
+if($LASTEXITCODE -or $volume -ne 'different'){throw "独立验证需要可确认位于非 C 盘的工作区。"}
+if(-not $ChromePath -and -not $AccessOnly -and -not $AntigravityOnly){
     $candidates=@("$env:LOCALAPPDATA/Google/Chrome/Application/chrome.exe","$env:ProgramFiles/Google/Chrome/Application/chrome.exe")
     $ChromePath=$candidates | Where-Object {Test-Path -LiteralPath $_ -PathType Leaf} | Select-Object -First 1
 }
-if(-not $ChromePath -or [IO.Path]::GetFileName($ChromePath) -ne "chrome.exe"){throw "需要 Google Chrome；请用 -ChromePath 指定，不会使用 Edge。"}
-& $Python -c "import websocket"
-if($LASTEXITCODE){throw "需要已有 Python websocket-client 包；脚本不自动安装。"}
+if(-not $AccessOnly -and -not $AntigravityOnly -and (-not $ChromePath -or [IO.Path]::GetFileName($ChromePath) -ne "chrome.exe")){throw "需要 Google Chrome；请用 -ChromePath 指定，不会使用 Edge。"}
+if(-not $AccessOnly -and -not $AntigravityOnly){
+    & $Python -c "import websocket"
+    if($LASTEXITCODE){throw "需要已有 Python websocket-client 包；脚本不自动安装。"}
+}
 $task=Join-Path $workspace (".tmp/agent-mode-"+[Guid]::NewGuid().ToString("N"))
-$mock=$null;$dev=$null;$oldTemp=$env:TEMP;$oldTmp=$env:TMP;$passed=$false
+$mock=$null;$wslMock=$null;$wslModel=$null;$wslNativeTask=$null;$dev=$null;$oldTemp=$env:TEMP;$oldTmp=$env:TMP;$passed=$false
+$devExe=[IO.Path]::GetFullPath("$task/sTerm-Agent-Dev.exe")
 function Start-Isolated([string]$Program,[string[]]$Arguments,[hashtable]$Values){
     $info=[Diagnostics.ProcessStartInfo]::new()
     $info.FileName=$Program;$info.WorkingDirectory=$workspace;$info.UseShellExecute=$false;$info.CreateNoWindow=$true
@@ -89,7 +94,11 @@ screen_reader_detection_done = true
             & cargo build --manifest-path "src-tauri/Cargo.toml" --profile agent-test
             if($LASTEXITCODE){throw "独立调试版构建失败。"}
         }finally{$env:TAURI_CONFIG=$oldTauriConfig}
-        Copy-Item -LiteralPath "$workspace/src-tauri/target/agent-test/sterm.exe" -Destination "$workspace/src-tauri/target/agent-test/sTerm-Agent-Dev.exe" -Force
+        Copy-Item -LiteralPath "$workspace/src-tauri/target/agent-test/sterm.exe" -Destination "$devExe" -Force
+        foreach($name in @("conpty.dll","OpenConsole.exe")){
+            Copy-Item -LiteralPath "$workspace/src-tauri/resources/conpty/$name" -Destination "$task/$name" -Force
+        }
+        if($AntigravityWslOnly){Copy-Item -LiteralPath "$workspace/src-tauri/resources/linux-agent" -Destination "$task/linux-agent" -Recurse}
     }finally{Pop-Location}
     $values=$baseEnv.Clone()
     $values.STERM_DEV_DATA_DIR="$task/appdata";$values.STERM_DEV_PROBE="1"
@@ -99,14 +108,65 @@ screen_reader_detection_done = true
     $values.ANTHROPIC_BASE_URL=$endpoint;$values.ANTHROPIC_API_KEY="sk-ant-sterm-mod-isolated-placeholder"
     $values.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1";$values.DISABLE_TELEMETRY="1";$values.DISABLE_ERROR_REPORTING="1";$values.DISABLE_AUTOUPDATER="1"
     $values.WEBVIEW2_USER_DATA_FOLDER="$task/webview";$values.APPDATA="$task/appdata";$values.LOCALAPPDATA="$task/localappdata"
-    $dev=Start-Isolated "$workspace/src-tauri/target/agent-test/sTerm-Agent-Dev.exe" @() $values
+    if($AntigravityOnly){
+        $agy=Get-Command agy.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1
+        $agyProfile="$task/agy-profile"
+        $agyData="$agyProfile/.gemini/antigravity-cli"
+        New-Item -ItemType Directory -Path "$agyData/cache" -Force|Out-Null
+        @{consumerOnboardingComplete=$true;onboardingComplete=$true} | ConvertTo-Json -Compress | Set-Content -LiteralPath "$agyData/cache/onboarding.json" -Encoding UTF8
+        @{modelProvider="gemini"} | ConvertTo-Json -Compress | Set-Content -LiteralPath "$agyData/settings.json" -Encoding UTF8
+        $values.USERPROFILE=$agyProfile;$values.HOMEDRIVE=[IO.Path]::GetPathRoot($agyProfile).TrimEnd('\');$values.HOMEPATH=$agyProfile.Substring($values.HOMEDRIVE.Length)
+        $values.GEMINI_API_KEY="isolated-test-placeholder";$values.GOOGLE_GEMINI_BASE_URL=$endpoint
+        $values.HTTP_PROXY=$endpoint;$values.HTTPS_PROXY=$endpoint;$values.ALL_PROXY=$endpoint
+        $values.AGY_CLI_DISABLE_AUTO_UPDATE="true"
+    }
+    if($AntigravityWslOnly){
+        foreach($name in @("workspace","temp")){
+            New-Item -ItemType Directory -Path "$task/wsl/$name" -Force|Out-Null
+        }
+        $linuxTask=(& wsl.exe -d "$WslDistribution" --exec wslpath -a -u "$task/wsl").Trim()
+        $linuxRepo=(& wsl.exe -d "$WslDistribution" --exec wslpath -a -u "$workspace").Trim()
+        $linuxPath=(& wsl.exe -d "$WslDistribution" --exec sh -lc 'printf "%s/.local/bin:%s" "$HOME" "$PATH"').Trim()
+        if(-not $linuxTask.StartsWith('/mnt/') -or -not $linuxRepo.StartsWith('/mnt/') -or -not $linuxPath){throw "WSL 隔离目录或 PATH 无效。"}
+        $linuxPrivateRoot=$linuxTask
+        if($WslNativeTestRoot){
+            $nativeName=Split-Path $task -Leaf
+            $wslNativeTask=(& wsl.exe -d "$WslDistribution" --exec python3 -B -c 'import os,pathlib,sys; base=pathlib.Path(sys.argv[1]); assert base.is_absolute() and base.resolve()==base and base.stat().st_uid==os.getuid() and not base.stat().st_mode&0o022; task=base/sys.argv[2]; task.mkdir(mode=0o700); print(task)' "$WslNativeTestRoot" "$nativeName").Trim()
+            if($LASTEXITCODE -ne 0 -or -not $wslNativeTask.StartsWith("$WslNativeTestRoot/")){throw "WSL 原生隔离目录创建失败。"}
+            $linuxPrivateRoot=$wslNativeTask
+        }
+        $linuxProfile="$linuxPrivateRoot/profile"
+        $linuxTemp="$linuxPrivateRoot/temp"
+        $linuxRuntime="$linuxPrivateRoot/runtime"
+        & wsl.exe -d "$WslDistribution" --exec python3 -B -c 'import json,os,pathlib,sys; os.umask(0o077); root=pathlib.Path(sys.argv[1]); data=root/"profile/.gemini/antigravity-cli"; (data/"cache").mkdir(parents=True,exist_ok=True); (root/"temp").mkdir(exist_ok=True); (root/"runtime").mkdir(exist_ok=True); (data/"cache/onboarding.json").write_text(json.dumps({"consumerOnboardingComplete":True,"onboardingComplete":True})); (data/"settings.json").write_text(json.dumps({"modelProvider":"gemini"}))' "$linuxPrivateRoot"
+        if($LASTEXITCODE){throw "WSL AGY 隔离配置初始化失败。"}
+        $wslMock=Start-Isolated "wsl.exe" @("-d",$WslDistribution,"--exec","env","HOME=$linuxProfile","TMPDIR=$linuxTemp","PYTHONDONTWRITEBYTECODE=1","python3","-B","$linuxRepo/scripts/mock-agent-model.py",$linuxTask) $baseEnv
+        $deadline=[DateTime]::UtcNow.AddSeconds(15)
+        while(-not(Test-Path -LiteralPath "$task/wsl/mock-endpoint.json")){
+            if($wslMock.HasExited -or [DateTime]::UtcNow -gt $deadline){throw "WSL 模拟模型未启动。"}
+            Start-Sleep -Milliseconds 100
+        }
+        $wslModel=Get-Content -LiteralPath "$task/wsl/mock-endpoint.json" -Encoding UTF8 -Raw|ConvertFrom-Json
+        $linuxEnv=@{HOME=$linuxProfile;PATH=$linuxPath;TMPDIR=$linuxTemp;XDG_CACHE_HOME="$linuxProfile/.cache";XDG_CONFIG_HOME="$linuxProfile/.config";XDG_DATA_HOME="$linuxProfile/.local/share";
+            GEMINI_API_KEY="isolated-test-placeholder";GOOGLE_GEMINI_BASE_URL=$wslModel.endpoint;HTTP_PROXY=$wslModel.endpoint;HTTPS_PROXY=$wslModel.endpoint;ALL_PROXY=$wslModel.endpoint;NO_PROXY="127.0.0.1,localhost";
+            AGY_CLI_DISABLE_AUTO_UPDATE="true";PS1="STERM_AGY_WSL_READY> "}
+        $values.STERM_DEV_LINUX_DIR=$linuxRuntime
+        $values.STERM_DEV_LINUX_ENV=$linuxEnv|ConvertTo-Json -Compress
+    }
+    $dev=Start-Isolated "$devExe" @() $values
     $deadline=[DateTime]::UtcNow.AddSeconds(25)
     while(-not(Test-Path -LiteralPath "$task/appdata/probe-ready")){
         if($dev.HasExited){throw "隔离应用已退出：$($dev.ExitCode)"}
         if([DateTime]::UtcNow -gt $deadline){throw "隔离应用未报告驱动就绪。"}
         Start-Sleep -Milliseconds 100
     }
-    if($AccessOnly){
+    if($AntigravityOnly){
+        $agyArgs=@("-X","utf8","$PSScriptRoot/test-antigravity-agent.py",$task,$agy.Source,$endpoint)
+        if($AntigravityFeishuOnly){$agyArgs+=@("--feishu-only",$FeishuRelayPort.ToString())}
+        if($AntigravityWslOnly){$agyArgs+=@("--wsl-only",$WslDistribution,"$linuxTask/workspace",$wslModel.endpoint)}
+        & $Python @agyArgs
+        if($LASTEXITCODE){throw "Antigravity 独立 Agent 接入验证失败。"}
+    }elseif($AccessOnly){
         & $Python -X utf8 "$PSScriptRoot/test-agent-access.py" "$task"
         if($LASTEXITCODE){throw "Agent 接入生命周期验证失败。"}
     }else{
@@ -127,12 +187,36 @@ screen_reader_detection_done = true
     if($dev -and -not $dev.HasExited){
         try{Drive @{action="stop"}|Out-Null}catch{Write-Warning $_.Exception.Message}
         if(-not $dev.WaitForExit(10000)){
-            $expectedExe=[IO.Path]::GetFullPath("$workspace/src-tauri/target/agent-test/sTerm-Agent-Dev.exe")
+            $expectedExe=$devExe
             if($dev.MainModule.FileName -ne $expectedExe){throw "进程路径不匹配，拒绝结束。"}
             $dev.Kill();$dev.WaitForExit()
         }
     }
     if($mock -and -not $mock.HasExited){$mock.Kill();$mock.WaitForExit()}
+    if($wslMock -and -not $wslMock.HasExited){
+        if($wslModel){
+            $shutdown=@'
+import sys, urllib.request, http.client
+try:
+    urllib.request.build_opener(urllib.request.ProxyHandler({})).open(sys.argv[1]+"/shutdown", timeout=3).read()
+except (OSError, http.client.RemoteDisconnected):
+    pass
+'@
+            & wsl.exe -d "$WslDistribution" --exec env "HOME=$linuxProfile" "TMPDIR=$linuxTemp" python3 -B -c $shutdown $wslModel.endpoint
+        }
+        if(-not $wslMock.WaitForExit(5000)){
+            if(-not $wslModel){throw "无法确认 WSL 模拟进程身份，目录保留：$task"}
+            & wsl.exe -d "$WslDistribution" --exec python3 -B -c 'import os,pathlib,signal,sys; p=int(sys.argv[1]); args=pathlib.Path(f"/proc/{p}/cmdline").read_bytes().split(b"\0"); assert sys.argv[2].encode() in args; os.kill(p,signal.SIGTERM)' $wslModel.pid.ToString() "$linuxTask"
+            if($LASTEXITCODE -ne 0 -or -not $wslMock.WaitForExit(5000)){throw "WSL 模拟进程未结束，目录保留：$task"}
+        }
+    }
+    if($wslNativeTask){
+        if($KeepArtifacts){Write-Output "已按参数保留 WSL 原生验证产物：$wslNativeTask"}
+        else{
+            & wsl.exe -d "$WslDistribution" --exec python3 -B -c 'import os,pathlib,shutil,sys; base=pathlib.Path(sys.argv[1]).resolve(); target=pathlib.Path(sys.argv[2]); assert target.resolve()==target and target.parent==base and target.name.startswith("agent-mode-") and target.stat().st_uid==os.getuid(); shutil.rmtree(target); assert not target.exists()' "$WslNativeTestRoot" "$wslNativeTask"
+            if($LASTEXITCODE){throw "WSL 原生验证目录未能清理：$wslNativeTask"}
+        }
+    }
     $env:TEMP=$oldTemp;$env:TMP=$oldTmp
     if($KeepArtifacts){Write-Output "已按参数保留验证产物：$task"}
     else{
@@ -146,6 +230,9 @@ screen_reader_detection_done = true
     }
 }
 if($passed){
-    if($AccessOnly){Write-Output "PASS 独立 sTerm 接入开关、原生 CLI 生命周期与 Codex 目录筛选；临时进程已退出。"}
+    if($AntigravityWslOnly){Write-Output "PASS 隔离 sTerm + WSL Antigravity；临时进程已退出。"}
+    elseif($AntigravityFeishuOnly){Write-Output "PASS 隔离 sTerm + Antigravity 飞书通知；临时进程已退出。"}
+    elseif($AntigravityOnly){Write-Output "PASS 隔离 sTerm + Antigravity API Key 终端及网页 Agent 接入；临时进程已退出。"}
+    elseif($AccessOnly){Write-Output "PASS 独立 sTerm 接入开关、原生 CLI 生命周期与 Codex 目录筛选；临时进程已退出。"}
     else{Write-Output "PASS 隔离 sTerm + 两个 Claude + 两个 Codex + Google Chrome；临时进程已退出。"}
 }

@@ -4,6 +4,7 @@ pub(super) fn check(agent: &str, output: &str) -> Result<(), String> {
     let (minimum, required) = match agent {
         "claude" => ("2.1.287", "Claude Mods"),
         "codex" => ("0.145.0", "原生远程终端、后端认证及带回合身份的历史分页"),
+        "agy" => ("1.6.2", "Antigravity 独立后端及原生状态流"),
         _ => return Err("不支持的 Agent".into()),
     };
     let version = output.split_whitespace()

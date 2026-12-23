@@ -51,7 +51,7 @@ struct SavedPosition {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-pub enum Agent { Claude, Codex, Pi }
+pub enum Agent { Claude, Codex, Pi, Agy }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -857,6 +857,15 @@ pub async fn overlay_activate(app: AppHandle, window: WebviewWindow, id: u32) ->
 mod tests {
     use super::*;
     use crate::storage::tests::TempDir;
+
+    #[test]
+    fn antigravity_session_matches_frontend_agent_name() {
+        let session: Session = serde_json::from_value(serde_json::json!({
+            "id": 1, "title": "Antigravity", "agent": "agy", "status": "running", "active": true,
+        })).unwrap();
+        assert_eq!(session.agent, Agent::Agy);
+        assert_eq!(serde_json::to_value(session).unwrap()["agent"], "agy");
+    }
 
     #[test]
     fn positions_survive_negative_monitor_coordinates_and_removed_screens() {

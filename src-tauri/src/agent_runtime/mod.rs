@@ -5,6 +5,9 @@ mod presentation;
 pub(crate) mod hub;
 mod bridge;
 mod compatibility;
+mod antigravity;
+mod antigravity_mapping;
+mod antigravity_transcript;
 mod claude_history;
 mod history;
 pub(crate) mod linux;
@@ -27,15 +30,24 @@ pub struct State {
     pub hub: SharedHub,
     pub shell: shell::ShellState,
     pub linux: linux::LinuxState,
+    agy: antigravity::AgyState,
     bridge: tokio::sync::Mutex<Option<bridge::Bridge>>,
     codex: tokio::sync::Mutex<Option<launcher::CodexServer>>,
 }
 
 impl State {
-    async fn bridge(&self) -> Result<String, String> {
+    pub(crate) fn agy_terminal_event(&self, tab:u32, generation:u32, event:crate::agent_turn::AgentEvent) {
+        if let Some(runtime) = self.hub.remote_agy_runtime(tab,generation) { self.agy.terminal_event(&runtime,event); }
+    }
+
+    async fn bridge(&self, claude: bool) -> Result<String, String> {
         let mut current = self.bridge.lock().await;
         if current.is_none() {
-            *current = Some(bridge::Bridge::start(self.hub.clone()).await?);
+            *current = Some(bridge::Bridge::start(self.hub.clone(), self.agy.clone()).await?);
+        }
+        let bridge = current.as_mut().unwrap();
+        if claude && !bridge.claude_expiry_started {
+            bridge.claude_expiry_started = true;
             let weak = std::sync::Arc::downgrade(&self.hub);
             tokio::spawn(async move {
                 loop {
@@ -45,7 +57,7 @@ impl State {
                 }
             });
         }
-        Ok(current.as_ref().unwrap().address.clone())
+        Ok(bridge.address.clone())
     }
 
     pub fn retire(&self, tab: u32, generation: u32) {
@@ -60,6 +72,8 @@ impl State {
         if let Ok(mut server) = self.codex.try_lock() { *server = None; }
     }
 }
+
+pub(crate) fn agy_title_callback() { antigravity::title_callback(); }
 
 #[tauri::command]
 pub fn agent_runtime_list(window: tauri::WebviewWindow, state: tauri::State<State>) -> Result<serde_json::Value, String> {

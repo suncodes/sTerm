@@ -38,7 +38,7 @@ fn finish_owned(owned: &mut HashMap<String, NativeProcess>, hub: &Hub, runtime: 
 
 pub struct Bootstrap { pub script: PathBuf, pub address: String, pub token: String }
 #[derive(Deserialize)]
-struct LaunchRequest { agent: String, cwd: String, args: Vec<String> }
+struct LaunchRequest { agent: String, cwd: String, args: Vec<String>, program: Option<PathBuf> }
 #[derive(Deserialize)]
 #[serde(rename_all="camelCase")]
 struct Started { runtime_id: String, pid: u32 }
@@ -127,12 +127,18 @@ fn quote_argument(value:&str)->String{
 }
 async fn launch(AxumState(app):AxumState<AppHandle>,Path(id):Path<String>,ConnectInfo(peer):ConnectInfo<SocketAddr>,headers:HeaderMap,Json(request):Json<LaunchRequest>)->Reply{
     let binding=authorized(&app,&id,&headers,peer)?;
-    if !["claude","codex"].contains(&request.agent.as_str())||request.args.len()>100||request.args.iter().any(|a|a.len()>32768||a.contains('\0')){return Err(failure("无效的 Agent 参数"))}
-    let program=launcher::executable(&request.agent).map_err(failure)?;
+    if !["claude","codex","agy"].contains(&request.agent.as_str())||request.args.len()>100||request.args.iter().any(|a|a.len()>32768||a.contains('\0')){return Err(failure("无效的 Agent 参数"))}
+    let program=if request.agent=="agy" {
+        match request.program {
+            Some(program) if program.is_absolute() && program.is_file() && program.file_name().is_some_and(|name|name.to_string_lossy().eq_ignore_ascii_case("agy.exe")) => program,
+            Some(_) => return Err(failure("Antigravity 原生程序路径无效")),
+            None => launcher::executable("agy").map_err(failure)?,
+        }
+    } else { launcher::executable(&request.agent).map_err(failure)? };
     let remote = app.state::<crate::remote::RemoteState>().current().is_some();
     let feishu = app.state::<crate::feishu::State>().streams_progress();
     if !enabled(&app) || !(remote || feishu) { return Ok(Json(json!({"passthrough":true,"program":program}))) }
-    let options=if request.agent=="codex"{codex_options(&request.args,&request.cwd)}else if interactive_claude(&request.args){Some(Options{cwd:request.cwd.clone(),tui:request.args.clone(),..Default::default()})}else{None};
+    let options=if request.agent=="codex"{codex_options(&request.args,&request.cwd)}else if (request.agent=="claude"&&interactive_claude(&request.args))||(request.agent=="agy"&&super::antigravity::interactive(&request.args)){Some(Options{cwd:request.cwd.clone(),tui:request.args.clone(),..Default::default()})}else{None};
     let Some(mut options)=options else{return Ok(Json(json!({"passthrough":true,"program":program,"message":"当前命令或参数使用原生 CLI，未启用 Agent 结构化接入。"})))};
     let state=app.state::<State>();
     let _launch = binding.launch.lock().await;
@@ -144,7 +150,7 @@ async fn launch(AxumState(app):AxumState<AppHandle>,Path(id):Path<String>,Connec
     options.cwd=std::path::absolute(&options.cwd).map_err(failure)?.to_string_lossy().into_owned();
     state.hub.retire(binding.tab,binding.generation);
     if !PathBuf::from(&options.cwd).is_dir(){return Err(failure("工作目录不存在"))}
-    let launch=match launcher::prepare_arguments(&app,&state,binding.tab,binding.generation,&request.agent,&options.cwd,options.resume,options.resume_picker,options.tui).await{
+    let launch=match launcher::prepare_arguments(&app,&state,binding.tab,binding.generation,&request.agent,program.clone(),&options.cwd,options.resume,options.resume_picker,options.tui).await{
         Ok(launch)=>launch,
         Err(message)=>return Ok(Json(json!({"passthrough":true,"program":program,"message":format!("Agent 接入未启用，继续使用原生 CLI：{message}")}))),
     };
@@ -160,6 +166,7 @@ async fn started(AxumState(app):AxumState<AppHandle>,Path(id):Path<String>,Conne
     let state=app.state::<State>();
     let parent=app.state::<crate::AppState>().ptys.shell_pid(binding.tab,binding.generation).ok_or_else(||failure("原 Shell 已退出"))?;
     state.shell.register_started(&state.hub,&binding,&request,parent).map_err(failure)?;
+    state.agy.started(&request.runtime_id, request.pid);
     Ok(Json(json!({"ok":true})))
 }
 async fn finish(AxumState(app):AxumState<AppHandle>,Path(id):Path<String>,ConnectInfo(peer):ConnectInfo<SocketAddr>,headers:HeaderMap,Json(request):Json<Finished>)->Reply{
@@ -191,7 +198,7 @@ impl ShellState{
             finished.push(runtime.clone());
         }
         for runtime in finished { finish_owned(&mut owned, hub, &runtime); }
-        if ["claude", "codex"].iter().any(|agent| hub.has_live_agent(tab, generation, agent)) {
+        if ["claude", "codex", "agy"].iter().any(|agent| hub.has_live_agent(tab, generation, agent)) {
             return Err("此终端已有 Agent 会话".into());
         }
         Ok(())

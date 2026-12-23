@@ -357,7 +357,9 @@ export class Sidebar {
             ? `claude --resume ${s.session_id}`
             : s.agent === "pi"
               ? `pi --session ${s.session_id}`
-              : `codex resume ${s.session_id}`;
+              : s.agent === "agy"
+                ? `agy -r ${s.session_id}`
+                : `codex resume ${s.session_id}`;
         void (async () => {
           await s2.changeDirectory(ws.path);
           await s2.writeCommand(cmd);
@@ -873,7 +875,7 @@ export class Sidebar {
     menu.className = "context-menu import-menu";
     const loading = document.createElement("div");
     loading.className = "menu-item dim";
-    loading.textContent = "正在扫描 ~/.claude 与 ~/.codex …";
+    loading.textContent = "正在扫描 Agent 历史工作区…";
     menu.appendChild(loading);
     this.showMenuAt(menu, x, y);
 
@@ -884,7 +886,7 @@ export class Sidebar {
       return;
     }
     if (list.length === 0) {
-      showToast("未发现历史工作区（~/.claude/projects 与 ~/.codex/sessions 为空）", [
+      showToast("未发现 Agent 历史工作区", [
         { label: "关闭", onClick: () => {} },
       ]);
       return;

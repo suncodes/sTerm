@@ -26,7 +26,7 @@ sTerm 是本地桌面应用。默认不发起遥测、分析或账号登录请�
 
 ## 显式集成操作
 
-sTerm 默认不改写 PowerShell profile、Claude/Codex 配置或 Pi 配置。
+sTerm 默认不改写 PowerShell profile、Claude/Codex/Antigravity 配置或 Pi 配置。
 
 - 在「设置 → 集成」安装 PowerShell 集成时，sTerm 仅向当前 $PROFILE 写入带有 sTerm 标记的 OSC 7 代码块。移除操作只删除该代码块；每次变更前保留同目录 .bak 备份。
 - 在同一页面安装/更新 Agent 集成时，Claude/Codex 仅清理旧版 sTerm Hook，Pi 仅在本机已安装 Pi 时写入其 sterm-events.ts 扩展。已有配置修改前同样保留 .bak 备份。
@@ -36,7 +36,7 @@ sTerm 默认不改写 PowerShell profile、Claude/Codex 配置或 Pi 配置。
 
 在「设置 → 通知」主动启用后，sTerm 通过飞书企业自建应用的加密 WebSocket 长连接接收授权群消息，并向配置的群发送完成卡片。完成卡片包含会话标题、Agent 名称、会话编号、完成时间和可选的远程会话链接。电脑端可填写允许续问的 Open ID，或在名单留空时开启「允许群内所有用户续问」。符合授权条件的群成员在对应会话话题中 @ 机器人发送的普通文本会写入原会话。斜杠命令、感叹号命令、控制字符和未授权用户消息会被拒绝。飞书凭证和配置使用当前 Windows 用户 DPAPI 加密保存。
 
-「推送 Agent 实时进展」默认关闭。开启后，sTerm 将接入的 Claude Code 或 Codex 主 Agent 本轮回答正文、运行状态和会话信息发送到目标飞书群。目标群成员可看到卡片正文。正文可能包含 Agent 在生成回答时引用的项目资料，已发送的内容按飞书群消息规则保存。 [实时进展配置](docs/feishu-notifications.md#实时进展)
+「推送 Agent 实时进展」默认关闭。开启后，sTerm 将接入的 Claude Code、Codex 或 Antigravity 主 Agent 本轮回答正文、运行状态和会话信息发送到目标飞书群。目标群成员可看到卡片正文。正文可能包含 Agent 在生成回答时引用的项目资料，已发送的内容按飞书群消息规则保存。 [实时进展配置](docs/feishu-notifications.md#实时进展)
 
 通知链接优先使用已有浏览器授权。启用 6 位访问码时，未授权浏览器通过访问码登录。未启用访问码时，卡片包含一次性临时配对凭证，有效期为 5 分钟，持有者可按当前远程分享权限访问。授权用户可在原话题中发送「打开会话」获取新链接。此消息由机器人处理，临时凭证不写入诊断日志。
 
@@ -54,9 +54,9 @@ sTerm 不注册系统服务、不改写系统环境变量或防火墙规则；�
 
 ## Agent 模式
 
-从顶栏 Agent 面板启动时，sTerm 为该原生进程加载本地 Claude Mod，或创建自有认证 Codex app-server，不改写全局 CLI 配置。Agent 的模型认证及原生历史仍由该 CLI 管理。内部服务只绑定 loopback，浏览器不获得模型 API Key 或内部桥接令牌。
+从 Shell 自动接入时，sTerm 为对应原生进程加载本地 Claude Mod、创建自有认证 Codex app-server，或通过本次 Antigravity 启动设置绑定其独立 TUI 的实际会话。Antigravity 发现文件中的 CSRF 凭据仅在宿主使用。Linux 独立存档模式通过会话辅助程序读取对应原生 transcript.jsonl 的有限页面，Windows 工作区历史基于原生会话摘要数据库进行只读查询。Agent 的模型认证及原生历史由该 CLI 管理。内部服务只绑定 loopback，浏览器不获得模型 API Key 或内部桥接令牌。
 
-Agent 分享默认关闭；显式授权后向同一远程服务的已登录浏览器发送有限的结构化历史、流式文本、工具参数/结果与审批内容。允许操作和允许查看分开校验；多个网页与原生终端均能操作同一实例。网页快照及回执保留在内存，不新增提示词/响应诊断日志。草稿保存在当前标签页 sessionStorage；关闭该标签页或清除站点数据可清理。
+Agent 网页访问遵循远程服务状态及各会话的分享权限。向同一远程服务的已登录浏览器发送允许分享会话的有限结构化历史、流式文本、工具参数/结果与审批内容。允许操作和允许查看分开校验；多个网页与原生终端均能操作同一实例。网页快照及回执保留在内存，不新增提示词/响应诊断日志。草稿保存在当前标签页 sessionStorage；关闭该标签页或清除站点数据可清理。
 
 关闭远程访问只撤销浏览器操作，不停止原生 Agent；关闭相应终端标签或退出应用会停止本实例创建的进程，不操作其他 sTerm 或既有 daemon。更多边界见 [Agent 模式说明](docs/agent-mode.md)。
 

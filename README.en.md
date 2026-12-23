@@ -8,9 +8,10 @@ sTerm is a lightweight Windows terminal optimized for everyday AI coding-agent w
 
 - PowerShell 7, Windows PowerShell, and cmd sessions powered by ConPTY
 - Tabs, saved workspaces, folders, and recent agent-session discovery
-- Optional status indicators for Claude Code, Codex, and Pi, with edge-docking status strips and a neutral empty-state handle
+- Optional status indicators for Claude Code, Codex, Antigravity, and Pi, with edge-docking status strips and a neutral empty-state handle
 - Search, keyboard shortcuts, configurable fonts, and an optional always-on-top status overlay
 - Optional QR-paired browser access to shared sessions over LAN, Cloudflare Tunnel, or ngrok; tunnel agents download on demand
+- Web Agent mode for Claude Code, Codex, and Antigravity's standalone API-key sessions on Windows and WSL, with native conversations, history, and controls according to each CLI's capabilities
 
 ## Requirements
 

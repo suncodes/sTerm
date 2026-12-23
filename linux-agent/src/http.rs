@@ -76,6 +76,10 @@ pub fn respond(stream: &mut TcpStream, status: u16, body: Value) -> Result<()> {
 }
 
 pub fn call(address: &str, token: &str, route: &str, body: Value) -> Result<Value> {
+    call_with_timeout(address, token, route, body, Duration::from_secs(50))
+}
+
+pub fn call_with_timeout(address: &str, token: &str, route: &str, body: Value, timeout: Duration) -> Result<Value> {
     let port = address
         .strip_prefix("http://127.0.0.1:")
         .and_then(|port| port.parse::<u16>().ok())
@@ -84,13 +88,13 @@ pub fn call(address: &str, token: &str, route: &str, body: Value) -> Result<Valu
         return Err("无效的会话凭据".into());
     }
     let mut stream =
-        TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(3))
+        TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), timeout.min(Duration::from_secs(3)))
             .map_err(|error| error.to_string())?;
     stream
-        .set_read_timeout(Some(Duration::from_secs(50)))
+        .set_read_timeout(Some(timeout))
         .map_err(|error| error.to_string())?;
     stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
+        .set_write_timeout(Some(timeout.min(Duration::from_secs(5))))
         .map_err(|error| error.to_string())?;
     let bytes = serde_json::to_vec(&body).map_err(|error| error.to_string())?;
     if bytes.len() > MAX_FRAME {

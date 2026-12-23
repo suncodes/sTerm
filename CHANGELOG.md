@@ -4,6 +4,20 @@ All notable changes to sTerm are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.9] - 2026-12-23
+
+### Added
+
+- Recognize Antigravity CLI (`agy`) sessions in terminal status indicators, the Agent overlay, and Windows workspace history.
+- Connect standalone Antigravity API-key sessions to the web Agent view on Windows, including native history, multiline input, stopping, one-time permission decisions, and supported questions.
+- Support Antigravity on WSL using native session identity, transcript history, shared terminal input, and turn controls. Handle approvals and questions in the native terminal when using transcript mode.
+- Support Feishu progress cards and completion notifications for Antigravity sessions.
+
+### Fixed
+
+- Deliver Antigravity progress and completion notifications for fast first turns and subsequent turns whose native execution identity arrives late, with completion fallback and duplicate prevention.
+- Reclaim managed WSL Antigravity sessions and their forwarding resources on native exit, allowing the same terminal to launch another session.
+
 ## [0.3.8] - 2026-12-23
 
 ### Fixed

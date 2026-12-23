@@ -80,6 +80,7 @@ type PiIntegrationState = "installed" | "needs_update" | "not_installed" | "not_
 interface AgentIntegrationStatus {
   claude: "native";
   codex: "native";
+  agy: "native";
   pi: PiIntegrationState;
 }
 
@@ -348,10 +349,10 @@ export function openSettings(cb: SettingsCallbacks): void {
     const page = el("div");
     page.appendChild(el("div","settings-section","Agent 会话接入"));
     const accessRow=el("label","settings-row");
-    accessRow.append(el("span","settings-label","自动接入终端中的 Claude / Codex"));
+    accessRow.append(el("span","settings-label","自动接入终端中的 Claude / Codex / Antigravity"));
     const access=el("input","settings-switch");access.type="checkbox";access.disabled=true;
     access.setAttribute("aria-label","自动接入 Agent 会话");accessRow.append(access);page.append(accessRow);
-    page.append(el("p","settings-integration-description","开启远程访问后，启动 Claude / Codex 时自动接入网页 Agent 模式。远程访问关闭或本开关关闭时使用原生 CLI；开关变化在下次启动 Agent 时生效，已运行会话继续使用。不开启远程时仍可使用原生状态识别与悬浮窗。"));
+    page.append(el("p","settings-integration-description","开启远程访问或飞书实时进展后，启动受支持的 Agent 时自动接入。Antigravity 独立会话在获得原生会话 ID 后接入。开关变化在下次启动 Agent 时生效，基础终端状态识别与悬浮窗可独立使用。"));
     void invoke<{enabled:boolean}>("agent_access_status").then(status=>{access.checked=status.enabled;access.disabled=false;}).catch(error=>{page.append(el("p","settings-error",String(error)));});
     access.onchange=async()=>{
       access.disabled=true;
@@ -377,7 +378,7 @@ export function openSettings(cb: SettingsCallbacks): void {
 
     page.appendChild(el("div", "settings-section settings-integration-section", "Agent 状态"));
     page.appendChild(el("div", "settings-integration-description",
-      "Claude Code 和 Codex 使用 sTerm 内置的原生终端协议，不写入配置。Pi 使用可选扩展；检查或更新时只会清理旧版 sTerm Hook，并保留 .bak 备份。"));
+      "Claude Code、Codex 和 Antigravity 使用 sTerm 内置的原生终端协议，无需安装集成。Pi 使用可选扩展；检查或更新时只会清理旧版 sTerm Hook，并保留 .bak 备份。"));
     const agentStatuses = el("div", "settings-integration-status-list");
     const addAgentStatus = (name: string): HTMLSpanElement => {
       const row = el("div", "settings-integration-agent");
@@ -389,6 +390,7 @@ export function openSettings(cb: SettingsCallbacks): void {
     };
     const claudeState = addAgentStatus("Claude Code");
     const codexState = addAgentStatus("Codex");
+    const agyState = addAgentStatus("Antigravity");
     const piState = addAgentStatus("Pi");
     page.appendChild(agentStatuses);
     const installAgents = el("button", "settings-integration-btn settings-integration-agent-btn", "检查并更新 Agent 集成");
@@ -451,6 +453,7 @@ export function openSettings(cb: SettingsCallbacks): void {
         const status = await invoke<AgentIntegrationStatus>("agent_integration_status");
         setState(claudeState, "原生协议 · 无需安装", "ready");
         setState(codexState, "原生协议 · 无需安装", "ready");
+        setState(agyState, "原生协议 · 无需安装", "ready");
         const pi = {
           installed: ["已安装", "ready"] as const,
           needs_update: ["可更新", "warning"] as const,
@@ -462,6 +465,7 @@ export function openSettings(cb: SettingsCallbacks): void {
       } catch (reason) {
         setState(claudeState, "状态读取失败", "error");
         setState(codexState, "状态读取失败", "error");
+        setState(agyState, "状态读取失败", "error");
         setState(piState, "状态读取失败", "error");
         showResult("读取 Agent 集成状态失败：" + String(reason), true);
         return undefined;

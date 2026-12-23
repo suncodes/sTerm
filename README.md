@@ -2,7 +2,7 @@
 
 [English](README.en.md) · [隐私说明](PRIVACY.md) · [贡献指南](CONTRIBUTING.md) · [安全策略](SECURITY.md)
 
-sTerm 是一个面向 Windows 的轻量级本地终端，针对 Claude Code、Codex、Pi 等 AI 编程 Agent 的日常工作流做了优化。它使用 Tauri 2、Rust ConPTY 和 xterm.js，不额外打包浏览器运行时。
+sTerm 是一个面向 Windows 的轻量级本地终端，针对 Claude Code、Codex、Antigravity、Pi 等 AI 编程 Agent 的日常工作流做了优化。它使用 Tauri 2、Rust ConPTY 和 xterm.js，不额外打包浏览器运行时。
 
 > 项目处于早期预览阶段。请在重要会话前自行保存工作成果。
 
@@ -12,11 +12,11 @@ sTerm 是一个面向 Windows 的轻量级本地终端，针对 Claude Code、Co
 | --- | --- |
 | 本地终端 | 基于 ConPTY，支持 PowerShell 7、Windows PowerShell 和 cmd |
 | 多标签与工作区 | 保存、分组、置顶工作区；从侧栏新建对应目录的会话 |
-| Agent 辅助 | 识别 Claude、Codex、Pi 的会话状态；从工作区查看可恢复的历史会话 |
+| Agent 辅助 | 识别 Claude、Codex、Antigravity、Pi 的会话状态，从工作区查看可恢复的历史会话 |
 | 高效操作 | 搜索、复制粘贴、字号调整、侧栏折叠、快捷键和右键菜单 |
 | 可选悬浮窗 | 在主窗口最小化后展示当前 Agent 会话状态；拖至屏幕边缘可收起为状态点条，空状态显示中性把手 |
 | 可选远程访问 | 手机或浏览器扫码查看与接管已分享终端；支持局域网、Cloudflare Tunnel 和 ngrok，公网组件按需下载 |
-| Agent 网页模式 | Claude/Codex 原生终端与响应式消息页面共享会话，支持模型、审批、停止及受支持的权限操作；默认不分享 |
+| Agent 网页模式 | Windows 与 WSL 的 Claude、Codex 和 API Key 模式下的 Antigravity 原生终端与响应式消息页面共享会话，按各 Agent 能力支持正文、模型、审批与停止 |
 | 可选飞书通知 | 在飞书群查看 Agent 实时进展及完成通知，可在对应话题续问或打开原会话 |
 
 ## 系统要求
@@ -66,7 +66,7 @@ npm run tauri build
 
 远程入口为「设置 → 远程访问」，支持统一默认权限与会话例外；手机通过右侧列表切换会话。已有安装版正在使用时，可运行 `npm run dev:remote` 启动隔离配置的开发版。扫码及公网配置见 [远程访问说明](docs/remote-access.md)。
 
-开启远程访问与自动接入后，在终端中照常运行 claude / codex，即可通过网页右上角「终端 / Agent」查看同一会话的两种视图。分享与输入沿用远程访问默认规则和单会话例外，电脑底栏「远程已开」可查看当前标签状态并打开设置。使用与已验证版本见 [Agent 模式说明](docs/agent-mode.md)。
+开启远程访问与自动接入后，在终端中照常运行 `claude`、`codex` 或 `agy`，即可通过网页右上角「终端 / Agent」查看同一会话的两种视图。Antigravity 在 Windows 与受控入口的 WSL 中支持 API Key 独立会话，新会话获得原生 ID 后出现在 Agent 页面。分享与输入沿用远程访问默认规则和单会话例外，电脑底栏「远程已开」可查看当前标签状态并打开设置。使用与已验证能力见 [Agent 模式说明](docs/agent-mode.md)。
 
 飞书入口为「设置 → 通知」，配置步骤见 [飞书通知与续问](docs/feishu-notifications.md)。
 
@@ -97,7 +97,7 @@ npm run release -- 0.1.4 -IncludeWorkingTree -Approve
 
 ## Agent 与 Shell 集成
 
-Claude Code 和 Codex 优先使用原生终端状态协议。sTerm 默认不会修改 PowerShell profile、Claude/Codex 配置或 Pi 配置。
+Claude Code、Codex 和 Antigravity 使用原生终端状态协议。sTerm 默认不会修改 PowerShell profile、Claude/Codex/Antigravity 配置或 Pi 配置。
 
 如需更精确地跟踪 PowerShell 当前目录，打开「设置 → 集成」并显式安装 PowerShell 集成。该操作只在 $PROFILE 中添加 sTerm 标记包围的 OSC 7 代码块；移除时也只删除该代码块，修改前保留 .bak 备份。
 

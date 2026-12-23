@@ -22,6 +22,7 @@ pub struct Record {
     history: Option<Source>,
     history_key: uuid::Uuid,
     environment: String,
+    agy_notifications: Option<AgyNotifications>,
 }
 
 #[derive(Default)]
@@ -37,6 +38,50 @@ pub(crate) struct TurnStart {
     pub runtime_id: String,
     pub session_id: String,
     pub turn_id: String,
+}
+
+#[derive(Default)]
+struct AgyNotifications {
+    registered_at_ms: u64,
+    scheduled: Option<TurnStart>,
+    terminal_completed: Option<TurnStart>,
+    fallback_at_ms: Option<u64>,
+}
+
+impl AgyNotifications {
+    fn schedule(&mut self, session: &Session, sender: &mpsc::UnboundedSender<TurnStart>, observed_running: bool) -> Option<TurnStart> {
+        if session.session_id.is_empty() || session.turn_id.is_empty()
+            || matches!(session.state.as_str(), "connecting" | "offline" | "exited") {
+            return None;
+        }
+        let turn = TurnStart { runtime_id: session.runtime_id.clone(), session_id: session.session_id.clone(), turn_id: session.turn_id.clone() };
+        if self.terminal_completed.as_ref() == Some(&turn) { return None; }
+        if self.scheduled.as_ref() == Some(&turn) { return Some(turn); }
+        let started_at = session.turns.iter().rev().find(|value| value["id"] == turn.turn_id && value["agentId"] == "")
+            .and_then(|value| value["startedAtMs"].as_u64());
+        let running = observed_running || matches!(session.state.as_str(), "running" | "waiting" | "retrying");
+        // 较快的回合可能只留下终态快照。按原生开始时间排除恢复的历史回合。
+        if !running && started_at.is_none_or(|at| at < self.registered_at_ms) { return None; }
+        // OSC 已发送普通完成通知时，迟到的同轮结构化状态不再创建第二张卡片。
+        if self.fallback_at_ms.is_some_and(|fallback| started_at.is_none_or(|at| at <= fallback)) { return None; }
+        sender.send(turn.clone()).ok()?;
+        self.scheduled = Some(turn.clone());
+        Some(turn)
+    }
+
+    fn complete(&mut self, session: &Session, sender: Option<&mpsc::UnboundedSender<TurnStart>>) -> bool {
+        if matches!(session.state.as_str(), "idle" | "running" | "waiting") {
+            if let Some(turn) = sender.and_then(|sender| self.schedule(session, sender, false)) {
+                self.terminal_completed = Some(turn);
+                return true;
+            }
+        }
+        if !session.session_id.is_empty() && !session.turn_id.is_empty() {
+            self.terminal_completed = Some(TurnStart { runtime_id: session.runtime_id.clone(), session_id: session.session_id.clone(), turn_id: session.turn_id.clone() });
+        }
+        self.fallback_at_ms = Some(super::presentation::now_ms());
+        false
+    }
 }
 
 #[derive(Default)]
@@ -105,7 +150,7 @@ impl Hub {
         let session = Session {
             protocol_version: 1,
             runtime_id: id.clone(), session_id: String::new(), tab_id, generation, agent: agent.into(),
-            title: format!("{agent} · {}", std::path::Path::new(&cwd).file_name().unwrap_or_default().to_string_lossy()),
+            title: format!("{} · {}", if agent=="agy"{"Antigravity"}else{agent}, std::path::Path::new(&cwd).file_name().unwrap_or_default().to_string_lossy()),
             cwd, model: String::new(), models: Vec::new(), policy: String::new(), state: "connecting".into(),
             turn_id: String::new(), seq: 0, settings_revision: 0, shared: false, allow_control: false, read_only,
             capabilities: Capabilities::default(), items: Vec::new(), approvals: Vec::new(), error: None,
@@ -113,9 +158,10 @@ impl Hub {
             turns:Vec::new(), notices:Vec::new(), metadata:json!({}), clock_ms:super::presentation::now_ms(), history_available:false,
         };
         let mut inner = self.inner.lock().unwrap();
+        let agy_notifications = (agent == "agy").then(|| AgyNotifications { registered_at_ms: session.clock_ms, ..Default::default() });
         inner.records.insert(id.clone(), Record { session, suspended: false, token: token.clone(), last_seen: Instant::now(),
             pending: VecDeque::new(), commands: HashMap::new(), order: VecDeque::new(), changes: VecDeque::new(),
-            history: None, history_key: uuid::Uuid::new_v4(), environment });
+            history: None, history_key: uuid::Uuid::new_v4(), environment, agy_notifications });
         inner.revision += 1;
         drop(inner); self.changed.notify_waiters();
         (id, token)
@@ -123,7 +169,8 @@ impl Hub {
 
     pub fn list(&self, remote: bool) -> Value {
         let inner = self.inner.lock().unwrap();
-        let mut rows: Vec<_> = inner.records.values().filter(|r| (!remote || r.session.shared) && (r.environment.is_empty() || !r.session.session_id.is_empty())).map(|r| {
+        let mut rows: Vec<_> = inner.records.values().filter(|r| (!remote || r.session.shared)
+            && ((r.environment.is_empty() && r.session.agent != "agy") || !r.session.session_id.is_empty())).map(|r| {
             let s = &r.session;
             json!({"runtimeId":s.runtime_id,"sessionId":s.session_id,"tabId":s.tab_id,"generation":s.generation,
                 "agent":s.agent,"title":s.title,"cwd":s.cwd,"model":s.model,"state":s.state,
@@ -161,9 +208,35 @@ impl Hub {
         })
     }
 
+    pub(super) fn remote_agy_runtime(&self, tab: u32, generation: u32) -> Option<String> {
+        self.inner.lock().unwrap().records.values().find(|record| {
+            let session = &record.session;
+            !record.environment.is_empty() && session.tab_id == tab && session.generation == generation
+                && session.agent == "agy" && session.state != "exited"
+        }).map(|record|record.session.runtime_id.clone())
+    }
+
+    pub(crate) fn complete_agy_progress(&self, tab: u32, generation: u32) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        let sender = inner.turn_starts.clone().filter(|sender| !sender.is_closed());
+        let Some(record) = inner.records.values_mut().find(|record| {
+            let session = &record.session;
+            session.tab_id == tab && session.generation == generation && session.agent == "agy" && session.state != "exited"
+        }) else { return false; };
+        record.agy_notifications.as_mut().is_some_and(|notifications| notifications.complete(&record.session, sender.as_ref()))
+    }
+
     pub(super) fn set_codex_history(&self, id: &str, client: Option<Weak<Client>>) {
+        self.set_history(id, client.map(Source::Codex));
+    }
+
+    pub(super) fn set_agy_history(&self, id: &str, client: Option<Arc<super::antigravity::Client>>) {
+        self.set_history(id, client.map(Source::Agy));
+    }
+
+    pub(super) fn set_history(&self, id: &str, source: Option<Source>) {
         if let Some(record) = self.inner.lock().unwrap().records.get_mut(id) {
-            record.history = client.map(Source::Codex);
+            record.history = source;
             record.session.history_available = record.history.is_some();
             record.session.seq += 1;
             record.changes.clear();
@@ -274,6 +347,7 @@ impl Hub {
         if s.state == "connecting" || s.state == "offline" || s.state == "exited" { return Err("Agent 尚未连接".into()); }
         Self::validate_action(s, &command.action)?;
         match &command.action {
+            Action::SendText { .. } if s.agent == "agy" && !["idle", "failed", "interrupted"].contains(&s.state.as_str()) => return Err("请等待 Antigravity 当前回合结束".into()),
             Action::SendText { text } if !s.capabilities.send || text.trim().is_empty() || text.len() > 32 * 1024 => return Err("文字为空、过长或不支持发送".into()),
             Action::StopTurn { turn_id } if !s.capabilities.stop || turn_id.is_empty() || *turn_id != s.turn_id => return Err("此回合已结束".into()),
             Action::SetModel { model } if !s.capabilities.models || !s.models.contains(model) || !["idle","failed","interrupted"].contains(&s.state.as_str()) => return Err("请在空闲时选择可用模型".into()),
@@ -354,7 +428,7 @@ impl Hub {
         let current = records.get(id).ok_or("会话已结束")?;
         let environment = current.environment.as_str();
         let agent = current.session.agent.as_str();
-        if !environment.is_empty() && records.iter().any(|(owner,record)|owner != id && record.environment == environment
+        if (!environment.is_empty() || agent == "agy") && !session_id.is_empty() && records.iter().any(|(owner,record)|owner != id && record.environment == environment
             && record.session.agent == agent && record.session.session_id == session_id && record.session.state != "exited") { return Err("此原生会话已由同一环境的另一终端接入".into()); }
         let record = records.get_mut(id).ok_or("会话已结束")?;
         if record.session.read_only {
@@ -391,7 +465,7 @@ impl Hub {
         }
         if changed_session {
             record.history_key = uuid::Uuid::new_v4();
-            if record.session.agent == "claude" {
+            if matches!(record.session.agent.as_str(), "claude" | "agy") {
                 record.history = None;
                 record.session.history_available = false;
             }
@@ -413,6 +487,8 @@ impl Hub {
         let changes = events.clone();
         let sender = turn_starts.as_ref().filter(|sender| !sender.is_closed());
         let mut starts = Vec::new();
+        let previous_agy_turn = record.agy_notifications.as_ref().map(|_| (record.session.session_id.clone(), record.session.turn_id.clone()));
+        let mut agy_running = false;
         for event in events {
             let s = &mut record.session;
             match event {
@@ -427,14 +503,11 @@ impl Hub {
                 Event::State { state, turn_id } => {
                     if record.suspended { continue; }
                     if !["idle","running","waiting","offline","exited","retrying","failed","interrupted","blocked"].contains(&state.as_str()) { continue; }
-                    if state == "running" && !turn_id.is_empty() && s.turn_id != turn_id
-                        && !s.session_id.is_empty() && sender.is_some()
-                    {
-                        starts.push(TurnStart {
-                            runtime_id: s.runtime_id.clone(),
-                            session_id: s.session_id.clone(),
-                            turn_id: turn_id.clone(),
-                        });
+                    if state == "running" && !turn_id.is_empty() && !s.session_id.is_empty() && sender.is_some() {
+                        if s.agent == "agy" { agy_running = true; }
+                        else if s.turn_id != turn_id {
+                            starts.push(TurnStart { runtime_id: s.runtime_id.clone(), session_id: s.session_id.clone(), turn_id: turn_id.clone() });
+                        }
                     }
                     if state == "running" { s.error = None; }
                     s.state = if state=="running"&&s.interactions.iter().any(|i|i.blocking&&i.agent_id.is_empty()){"waiting".into()}else{state};
@@ -538,6 +611,13 @@ impl Hub {
         record.last_seen = Instant::now();
         *revision += 1;
         if let Some(sender) = sender {
+            if let Some((previous_session, previous_turn)) = previous_agy_turn {
+                if agy_running || record.session.session_id != previous_session || record.session.turn_id != previous_turn {
+                    if let Some(notifications) = &mut record.agy_notifications {
+                        notifications.schedule(&record.session, sender, agy_running);
+                    }
+                }
+            }
             for start in starts {
                 let _ = sender.send(start);
             }
@@ -719,6 +799,61 @@ pub type SharedHub = Arc<Hub>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn antigravity_requires_a_distinct_native_identity_before_sharing() {
+        let hub=Hub::default();
+        let (first,_)=hub.register("agy",1,2,"D:/same".into());
+        let (second,_)=hub.register("agy",2,2,"D:/same".into());
+        assert!(hub.list(false)["sessions"].as_array().unwrap().is_empty());
+        let ready=|id:&str|vec![Event::Ready{session_id:id.into(),model:"fixture".into(),models:vec![],capabilities:Capabilities::default()}];
+        hub.apply(&first,"native-a",ready("native-a")).unwrap();
+        assert!(hub.apply(&second,"native-a",ready("native-a")).is_err());
+        hub.apply(&second,"native-b",ready("native-b")).unwrap();
+        assert_eq!(hub.list(false)["sessions"].as_array().unwrap().len(),2);
+        hub.finish(&first);
+        assert!(hub.is_alive(&second));
+    }
+
+    #[test]
+    fn antigravity_schedules_fast_completed_turns_without_replaying_restored_history() {
+        let hub=Hub::default();
+        let (runtime,_)=hub.register("agy",1,2,"D:/project".into());
+        let mut starts=hub.turn_starts();
+        let ready=Event::Ready { session_id:"native".into(), model:"fixture".into(), models:vec![], capabilities:Capabilities::default() };
+        let completed=|turn:&str,started:u64|vec![Event::Turn { value:json!({"id":turn,"agentId":"","state":"completed","startedAtMs":started}) },
+            Event::State { state:"idle".into(), turn_id:turn.into() }];
+        let mut history=vec![ready];
+        history.extend(completed("old",0));
+        hub.apply(&runtime,"native",history).unwrap();
+        assert!(starts.try_recv().is_err());
+        hub.apply(&runtime,"native",completed("fast",super::super::presentation::now_ms())).unwrap();
+        assert_eq!(starts.try_recv().unwrap().turn_id,"fast");
+        assert!(hub.complete_agy_progress(1,2));
+        assert!(starts.try_recv().is_err());
+    }
+
+    #[test]
+    fn antigravity_late_progress_does_not_repeat_a_terminal_fallback() {
+        let hub=Hub::default();
+        let (runtime,_)=hub.register("agy",1,2,"D:/project".into());
+        let mut starts=hub.turn_starts();
+        let started=super::super::presentation::now_ms();
+        assert!(!hub.complete_agy_progress(1,2));
+        hub.apply(&runtime,"native",vec![
+            Event::Ready { session_id:"native".into(),model:"fixture".into(),models:vec![],capabilities:Capabilities::default() },
+            Event::Turn { value:json!({"id":"late","agentId":"","state":"completed","startedAtMs":started}) },
+            Event::State { state:"idle".into(),turn_id:"late".into() },
+        ]).unwrap();
+        assert!(starts.try_recv().is_err());
+        hub.apply(&runtime,"native",vec![
+            Event::Turn { value:json!({"id":"next","agentId":"","state":"running","startedAtMs":super::super::presentation::now_ms()+1}) },
+            Event::State { state:"running".into(),turn_id:"next".into() },
+        ]).unwrap();
+        assert_eq!(starts.try_recv().unwrap().turn_id,"next");
+        assert!(hub.complete_agy_progress(1,2));
+        assert!(starts.try_recv().is_err());
+    }
 
     #[tokio::test]
     async fn writable_wsl_keeps_identity_authorization_and_native_interaction_boundaries() {

@@ -1,4 +1,6 @@
 mod agent;
+mod agy_native;
+mod agy_transcript;
 mod http;
 mod process;
 mod transport;
@@ -38,6 +40,10 @@ fn run() -> Result<i32> {
     }
     if args.first().map(String::as_str) == Some("--agent") {
         return agent::run(args.get(1).ok_or("缺少 Agent")?, &args[2..]);
+    }
+    if args.first().map(String::as_str) == Some("--agy-title") {
+        agent::agy_title();
+        return Ok(0);
     }
     let mut input = io::stdin().lock();
     let configuration = frame(&mut input)?.ok_or("缺少初始化配置")?;

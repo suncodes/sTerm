@@ -129,6 +129,7 @@ impl OpenSession {
             }
             AgentEvent::Complete => !self.terminal_turn.take().is_some_and(|turn| {
                 turn.agent == agent && turn.progress_revision.is_some() && turn.progress_revision == revision
+                    && (agent != "agy" || managed)
             }),
             AgentEvent::Start | AgentEvent::Error | AgentEvent::End => {
                 self.terminal_turn = None;
@@ -516,9 +517,9 @@ impl State {
 }
 
 #[cfg(debug_assertions)]
-pub(crate) fn debug_enable(app: &AppHandle, port: u16) {
+pub(crate) fn debug_enable(app: &AppHandle, port: u16, progress: bool) {
     let config = Config { enabled:true, app_id:"cli_sterm_fixture".into(), app_secret:"fixture-secret".into(),
-        chat_id:"oc_fixture".into(), stream_progress:true, ..Config::default() };
+        chat_id:"oc_fixture".into(), stream_progress:progress, send_title:true, ..Config::default() };
     let api = Api::mock(config.clone(), std::net::SocketAddr::from(([127,0,0,1],port)));
     app.state::<State>().apply_with_api(app,config,Some(api));
 }
@@ -535,7 +536,7 @@ fn completed_card(title: &str, agent: &str, id: u32, at: SystemTime, link: Optio
 }
 
 fn agent_name(agent: &str) -> &'static str {
-    match agent { "claude" => "Claude Code", "codex" => "Codex", "pi" => "Pi", _ => "Agent" }
+    match agent { "claude" => "Claude Code", "codex" => "Codex", "pi" => "Pi", "agy" => "Antigravity", _ => "Agent" }
 }
 
 fn remote_link_elements(url: String) -> [Value; 2] {
@@ -632,10 +633,18 @@ pub fn feishu_agent_event(app: AppHandle, window: WebviewWindow, report: AgentRe
     let completed = if ssh.has_generation(report.id, report.generation) {
         ssh.report_agent_event(report.id, report.generation, &report.agent, report.event)
     } else { ptys.report_agent_event(report.id, report.generation, &report.agent, report.event) };
+    if report.agent == "agy" {
+        app.state::<crate::agent_runtime::State>().agy_terminal_event(report.id,report.generation,report.event);
+        if matches!(report.event, AgentEvent::Complete) && !completed { return Ok(()); }
+    }
     let title: String = report.title.chars().filter(|c| !c.is_control()).take(100).collect();
     let revision = state.progress_revision();
-    let managed = revision.is_some() && matches!(report.event, AgentEvent::Prompt)
-        && app.state::<crate::agent_runtime::State>().hub.has_live_agent(key.id, key.generation, &report.agent);
+    let hub=&app.state::<crate::agent_runtime::State>().hub;
+    let managed = revision.is_some() && match report.event {
+        AgentEvent::Prompt => hub.has_live_agent(key.id,key.generation,&report.agent),
+        AgentEvent::Complete if report.agent == "agy" => hub.complete_agy_progress(key.id,key.generation),
+        _ => false,
+    };
     let send = state.report_terminal(key, &report.agent, report.event, &title, revision, managed);
     if completed && send {
         state.push(&app, Completion {
@@ -700,6 +709,10 @@ mod tests {
 
         session.report("pi", AgentEvent::Prompt, Some(8), false);
         assert!(session.report("pi", AgentEvent::Complete, Some(8), false));
+        session.report("agy", AgentEvent::Prompt, Some(8), true);
+        assert!(!session.report("agy", AgentEvent::Complete, Some(8), true));
+        session.report("agy", AgentEvent::Prompt, Some(8), true);
+        assert!(session.report("agy", AgentEvent::Complete, Some(8), false));
     }
 
     #[test]
@@ -732,5 +745,7 @@ mod tests {
         assert_eq!(next_day["header"]["title"]["content"], "前端");
         assert_eq!(next_day["elements"][0]["text"]["content"], "Pi 已完成 · 会话 #1\n1970-01-02 04:00 UTC+08:00");
         assert_eq!(next_day["elements"].as_array().unwrap().len(), 1);
+        let agy = completed_card("测试", "agy", 3, SystemTime::UNIX_EPOCH, None);
+        assert_eq!(agy["elements"][0]["text"]["content"], "Antigravity 已完成 · 会话 #3\n1970-01-01 08:00 UTC+08:00");
     }
 }

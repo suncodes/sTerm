@@ -41,7 +41,10 @@ pub fn start(app: AppHandle) {
 async fn run(app: &AppHandle, command: &Value) -> Result<Value, String> {
     let state = app.state::<State>();
     match command["action"].as_str().unwrap_or_default() {
-        "feishu" => { crate::feishu::debug_enable(app,command["port"].as_u64().ok_or("port")? as u16); Ok(json!({})) }
+        "feishu" => {
+            crate::feishu::debug_enable(app, command["port"].as_u64().ok_or("port")? as u16, command["progress"].as_bool().unwrap_or(true));
+            Ok(json!({}))
+        }
         "ssh" => {
             crate::ssh::debug_connect(app,command["tab"].as_u64().ok_or("tab")? as u32,command["port"].as_u64().ok_or("port")? as u16,command["fingerprint"].as_str().ok_or("fingerprint")?).await?;
             Ok(json!({}))
@@ -73,6 +76,15 @@ async fn run(app: &AppHandle, command: &Value) -> Result<Value, String> {
             app.state::<crate::AppState>().ptys.write(command["tab"].as_u64().ok_or("tab")? as u32,2,command["data"].as_str().ok_or("data")?)?;
             Ok(json!({}))
         }
+        "agent_event" => {
+            let report=serde_json::from_value(json!({"id":command["tab"],"generation":2,"agent":command["agent"],
+                "event":command["event"],"title":command["title"].as_str().unwrap_or("sTerm 隔离测试")})).map_err(|_|"event")?;
+            let window=app.get_webview_window("main").ok_or("主窗口不存在")?;
+            crate::feishu::feishu_agent_event(app.clone(),window,report)?;
+            Ok(json!({}))
+        }
+        "agent_sessions" => Ok(json!(crate::agents::agent_sessions(command["cwd"].as_str().ok_or("cwd")?,20))),
+        "agent_imports" => Ok(json!(crate::agents::scan_import())),
         "list" => Ok(state.hub.list(false)),
         "snapshot" => Ok(json!(state.hub.snapshot(command["runtimeId"].as_str().ok_or("runtime")?,false)?)),
         "share" => {

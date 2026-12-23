@@ -126,7 +126,7 @@ impl PtyManager {
                 let directory=bootstrap.script.parent().unwrap().join("cmd");
                 std::fs::create_dir_all(&directory).map_err(|e|e.to_string())?;
                 let pwsh=resolve_shell("pwsh");
-                for agent in ["claude","codex","wsl"]{
+                for agent in ["claude","codex","agy","wsl"]{
                     let command=format!("@echo off\r\n\"{}\" -NoLogo -NoProfile -File \"{}\" {} %*\r\n",pwsh.program,bootstrap.script.display(),agent);
                     std::fs::write(directory.join(format!("{agent}.cmd")),command).map_err(|e|e.to_string())?;
                 }
@@ -138,7 +138,16 @@ impl PtyManager {
             }
         }
         cmd.env("TERM", "xterm-256color");
-        if shell.id == "cmd" { cmd.env("STERM_PATH_PERCENT", "%"); }
+        // AGY 1.6.2 在 Windows ConPTY 中的自动能力协商未启用 OSC 7501。
+        // 仅为 sTerm Shell 设置默认值，并允许用户通过原生环境变量覆盖。
+        if std::env::var_os("AGY_CLI_OSC7501").is_none() {
+            cmd.env("AGY_CLI_OSC7501", "on");
+        }
+        if shell.id == "cmd" {
+            cmd.env("STERM_PATH_PERCENT", "%");
+            let prompt = std::env::var("PROMPT").unwrap_or_else(|_| "$P$G".into());
+            cmd.env("PROMPT", format!("$E]133;A$E\\{prompt}"));
+        }
         cmd.env("STERM_TAB_ID", event_route);
         cmd.cwd(cwd.unwrap_or_else(|| {
             std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\".to_string())
@@ -264,6 +273,21 @@ impl PtyManager {
         let pty = self.get(id, generation).map_err(|_| "原会话已失效")?;
         let mut input = pty.input.lock().unwrap();
         input.submit(revision, text, paste)
+    }
+
+    pub(crate) fn submit_named_agent_text(&self, id: u32, generation: u32, agent: &str, text: &str, paste: bool) -> Result<(), String> {
+        let pty = self.get(id, generation).map_err(|_| "原会话已失效")?;
+        let mut input = pty.input.lock().unwrap();
+        if !input.agent.is_agent(agent) { return Err("当前终端 Agent 已切换或尚未就绪".into()); }
+        let revision = input.revision.load(Ordering::Relaxed);
+        input.submit(revision, text, paste)
+    }
+
+    pub(crate) fn interrupt_agy(&self, id: u32, generation: u32) -> Result<(), String> {
+        let pty = self.get(id,generation).map_err(|_| "原会话已失效")?;
+        let mut input = pty.input.lock().unwrap();
+        if !input.agent.is_agent("agy") { return Err("当前终端 Agent 已切换或尚未就绪".into()); }
+        input.write("\x1b",false).map_err(|error|error.to_string())
     }
 
     pub fn resize(&self, id: u32, generation: u32, cols: u16, rows: u16) -> Result<(), String> {
@@ -433,7 +457,7 @@ mod tests {
 
     #[test]
     fn local_editing_never_invalidates_a_ready_agent() {
-        for agent in ["claude", "pi", "codex"] {
+        for agent in ["claude", "pi", "codex", "agy"] {
             for edits in [vec!["draft", "\x7f\x7f\x7f\x7f\x7f"], vec!["\x1b[D", "\x1b[C", "\x1b[H", "\x1b[F"], vec!["existing draft"]] {
                 let (mut input, writer) = ready_input(agent);
                 for edit in &edits { input.write(edit, false).unwrap(); }

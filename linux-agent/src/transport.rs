@@ -1,5 +1,5 @@
 use crate::{
-    agent, http,
+    agent, agy_native, http,
     process::{self, Backend, Group},
     text, Result, MAX_FRAME,
 };
@@ -11,7 +11,7 @@ use std::{
     fs,
     io::{Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
-    os::unix::{fs::PermissionsExt, process::CommandExt},
+    os::{fd::{AsRawFd, FromRawFd, OwnedFd}, unix::{fs::PermissionsExt, process::CommandExt}},
     path::PathBuf,
     process::{Command, Stdio},
     sync::{
@@ -32,6 +32,8 @@ struct Context {
 struct Launch {
     parent: u32,
     identity: String,
+    child: Option<u32>,
+    agy_directory: Option<PathBuf>,
 }
 struct Listener {
     closed: Arc<AtomicBool>,
@@ -83,6 +85,12 @@ fn valid_id(value: &str) -> Result<&str> {
 
 fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn agy_directory(environment: &BTreeMap<String, String>) -> Result<PathBuf> {
+    let home=environment.get("HOME").map(PathBuf::from).filter(|path|path.is_absolute())
+        .ok_or("无法确定 Linux Antigravity 用户目录")?;
+    Ok(home.join(".gemini/antigravity-cli"))
 }
 
 impl Transport {
@@ -191,8 +199,11 @@ impl Transport {
             )
             .and_then(|_| fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)))
             .map_err(|error| error.to_string())?;
-            source.push_str(&format!("export STERM_LINUX_BRIDGE={}\nexport STERM_LINUX_TOKEN={}\nunalias claude codex 2>/dev/null\nfunction claude {{ {} --agent claude \"$@\"; }}\nfunction codex {{ {} --agent codex \"$@\"; }}\n",
-                quote(&address),quote(&transport.token),quote(&executable.to_string_lossy()),quote(&executable.to_string_lossy())));
+            let helper=quote(&executable.to_string_lossy());
+            source.push_str(&format!("export STERM_LINUX_BRIDGE={}\nexport STERM_LINUX_TOKEN={}\nunalias claude codex agy 2>/dev/null\nfunction claude {{ {helper} --agent claude \"$@\"; }}\nfunction codex {{ {helper} --agent codex \"$@\"; }}\nfunction agy {{ {helper} --agent agy \"$@\"; }}\n",
+                quote(&address),quote(&transport.token)));
+            source.push_str("export AGY_CLI_OSC7501=\"${AGY_CLI_OSC7501-on}\"\nfunction __sterm_prompt_marker { local status=$?; printf '\\033]133;A\\007'; return \"$status\"; }\n");
+            source.push_str("if [[ $(declare -p PROMPT_COMMAND 2>/dev/null) == 'declare -a '* ]]; then\n  PROMPT_COMMAND+=(__sterm_prompt_marker)\nelse\n  PROMPT_COMMAND=\"${PROMPT_COMMAND-}\"$'\\n'__sterm_prompt_marker\nfi\n");
             fs::write(&startup, source)
                 .and_then(|_| fs::set_permissions(&startup, fs::Permissions::from_mode(0o600)))
                 .map_err(|error| error.to_string())?;
@@ -276,21 +287,30 @@ impl Transport {
                 .as_u64()
                 .and_then(|value| u32::try_from(value).ok())
                 .ok_or("缺少 Agent 进程")?;
-            let launches = self.launches.lock().unwrap();
-            let launch = launches.get(runtime).ok_or("Linux 启动记录无效")?;
+            let mut launches = self.launches.lock().unwrap();
+            let launch = launches.get_mut(runtime).ok_or("Linux 启动记录无效")?;
             let group = Group::wrapper(parent, &self.directory.join("agent"))?;
             if launch.parent != parent || launch.identity != group.identity || !group.owns(child) {
                 return Err("Linux Agent 进程归属未确认".into());
             }
+            launch.child=Some(child);
+            let agy=launch.agy_directory.is_some();
+            let exit_handle=if agy {
+                let fd=unsafe { libc::syscall(libc::SYS_pidfd_open,child,0) } as i32;
+                if fd>=0 { Some(unsafe { OwnedFd::from_raw_fd(fd) }) } else { None }
+            } else { None };
             drop(launches);
-            let (status, body) = self.relay(route, json!({"runtimeId":runtime}), &request.token)?;
+            let body = if agy { json!({"runtimeId":runtime,"pid":child}) } else { json!({"runtimeId":runtime}) };
+            let (status, body) = self.relay(route, body, &request.token)?;
+            if status==200 { if let Some(handle)=exit_handle { self.watch_agy_exit(runtime.to_string(),child,handle); } }
             return http::respond(stream, status, body);
         }
         if route == "/launch" {
             let agent = text(&request.body, "agent")?;
-            if !["claude", "codex"].contains(&agent) {
+            if !["claude", "codex", "agy"].contains(&agent) {
                 return Err("不支持的 Agent".into());
             }
+            self.reclaim_agy_launches();
             let program = text(&request.body, "program")?.to_string();
             if !PathBuf::from(&program).is_absolute()
                 || !process::executable(&PathBuf::from(&program))
@@ -298,6 +318,7 @@ impl Transport {
                 return Err("终端 Agent 路径无效".into());
             }
             let environment = agent::environment(&request.body["environment"])?;
+            let agy_directory=if agent=="agy" { agy_directory(&environment).ok() } else { None };
             let parent = request.body["parent"]
                 .as_u64()
                 .and_then(|value| u32::try_from(value).ok())
@@ -334,6 +355,8 @@ impl Transport {
                         Launch {
                             parent,
                             identity: saved.group.identity,
+                            child: None,
+                            agy_directory,
                         },
                     );
                 }
@@ -360,6 +383,35 @@ impl Transport {
         })();
         self.pending.lock().unwrap().remove(&id);
         result
+    }
+
+    fn reclaim_agy_launches(&self) {
+        let expired:Vec<_>=self.launches.lock().unwrap().iter().filter(|(_, launch)| {
+            if launch.agy_directory.is_none() { return false; }
+            match Group::wrapper(launch.parent,&self.directory.join("agent")) {
+                Ok(group) if group.identity==launch.identity => launch.child.is_some_and(|pid| !group.owns(pid)),
+                _ => true,
+            }
+        }).map(|(runtime,_)|runtime.clone()).collect();
+        for runtime in expired { let _=self.relay("/finish",json!({"runtimeId":runtime}),&self.token); }
+    }
+
+    fn watch_agy_exit(self:&Arc<Self>, runtime:String, pid:u32, fd:OwnedFd) {
+        // pidfd 在原生进程退出时变为可读，等待期间不轮询进程。
+        let transport=self.clone();
+        thread::spawn(move || {
+            let mut event=libc::pollfd { fd:fd.as_raw_fd(), events:libc::POLLIN, revents:0 };
+            loop {
+                let result=unsafe { libc::poll(&mut event,1,-1) };
+                if result>0 { break; }
+                if result<0 && std::io::Error::last_os_error().kind()==std::io::ErrorKind::Interrupted { continue; }
+                return;
+            }
+            let owned=transport.launches.lock().unwrap().get(&runtime).is_some_and(|launch|launch.child==Some(pid));
+            if owned && !transport.stopped.load(Ordering::Relaxed) {
+                let _=transport.relay("/finish",json!({"runtimeId":runtime}),&transport.token);
+            }
+        });
     }
 
     fn command(self: &Arc<Self>, method: &str, params: &Value) -> Result<Value> {
@@ -419,6 +471,28 @@ impl Transport {
                 )
                 .map_err(|error| error.to_string())?;
                 Ok(json!({"plugin":plugin}))
+            }
+            "agy_prepare" => {
+                let contexts=self.contexts.lock().unwrap();
+                let context=contexts.get(text(params,"context")?).ok_or("终端启动环境已失效")?;
+                let settings=agy_native::launch_settings(&agy_directory(&context.environment)?)?;
+                let title_command=format!("{} --agy-title",quote(&self.directory.join("agent").to_string_lossy()));
+                Ok(json!({"settings":settings,"titleCommand":title_command}))
+            }
+            "agy_backend" | "agy_transcript" => {
+                let runtime=valid_id(text(params,"runtimeId")?)?;
+                let pid=params["pid"].as_u64().and_then(|value|u32::try_from(value).ok()).ok_or("缺少 Antigravity 进程")?;
+                let launches=self.launches.lock().unwrap();
+                let launch=launches.get(runtime).ok_or("Linux Antigravity 启动记录已结束")?;
+                let group=Group::wrapper(launch.parent,&self.directory.join("agent"))?;
+                if launch.child!=Some(pid)||launch.identity!=group.identity||!group.owns(pid) { return Err("Linux Antigravity 进程归属未确认".into()); }
+                let directory=launch.agy_directory.clone().ok_or("缺少 Antigravity 用户目录")?;
+                drop(launches);
+                if method == "agy_backend" { return Ok(agy_native::discover(&directory,pid)?.value(pid)); }
+                let conversation = text(params,"conversationId")?;
+                let before = params["before"].as_u64().map(u32::try_from).transpose().map_err(|_| "无效历史位置")?;
+                let limit = params["limit"].as_u64().unwrap_or(60).clamp(1,60) as usize;
+                crate::agy_transcript::page(&directory, conversation, before, limit)
             }
             "codex" => {
                 let runtime = valid_id(text(params, "runtimeId")?)?;
