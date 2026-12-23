@@ -1,6 +1,6 @@
 [package]
 name = "sterm"
-version = "0.3.8"
+version = "0.3.9"
 description = "sTerm - a lightweight local terminal for Windows"
 edition = "2021"
 license = "Apache-2.0"
