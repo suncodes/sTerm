@@ -4,7 +4,15 @@ function Invoke-sTermAgent {
     param([string]$Kind, [object[]]$NativeArguments)
     $requestHeaders = @{ Authorization = "Bearer " + $env:STERM_SHELL_TOKEN }
     $arguments = @($NativeArguments | ForEach-Object { [string]$_ })
-    $launch = Invoke-RestMethod -Uri ($env:STERM_SHELL_BRIDGE + "/launch") -Method Post -Headers $requestHeaders -ContentType "application/json; charset=utf-8" -Body (@{agent=$Kind;cwd=$ExecutionContext.SessionState.Path.CurrentLocation.ToString();args=$arguments} | ConvertTo-Json -Compress) -TimeoutSec 45
+    try {
+        $launch = Invoke-RestMethod -Uri ($env:STERM_SHELL_BRIDGE + "/launch") -Method Post -Headers $requestHeaders -ContentType "application/json; charset=utf-8" -Body (@{agent=$Kind;cwd=$ExecutionContext.SessionState.Path.CurrentLocation.ToString();args=$arguments} | ConvertTo-Json -Compress) -TimeoutSec 45 -ErrorAction Stop
+    } catch {
+        $global:LASTEXITCODE = 1
+        throw
+    }
+    if ([string]::IsNullOrWhiteSpace($launch.program) -or (-not $launch.passthrough -and [string]::IsNullOrWhiteSpace($launch.runtimeId))) {
+        throw "sTerm 返回的 Agent 启动信息不完整"
+    }
     if ($launch.passthrough) {
         if ($launch.message) { Write-Host $launch.message -ForegroundColor DarkGray }
         & $launch.program @arguments
@@ -21,7 +29,7 @@ function Invoke-sTermAgent {
         $process = [System.Diagnostics.Process]::Start($info)
         if (-not $process) { throw "无法启动 Agent" }
         try {
-            Invoke-RestMethod -Uri ($env:STERM_SHELL_BRIDGE + "/started") -Method Post -Headers $requestHeaders -ContentType "application/json; charset=utf-8" -Body (@{runtimeId=$launch.runtimeId;pid=$process.Id} | ConvertTo-Json -Compress) -TimeoutSec 8 | Out-Null
+            Invoke-RestMethod -Uri ($env:STERM_SHELL_BRIDGE + "/started") -Method Post -Headers $requestHeaders -ContentType "application/json; charset=utf-8" -Body (@{runtimeId=$launch.runtimeId;pid=$process.Id} | ConvertTo-Json -Compress) -TimeoutSec 8 -ErrorAction Stop | Out-Null
         } catch {
             if (-not $process.HasExited) { $process.Kill() }
             throw
@@ -31,7 +39,7 @@ function Invoke-sTermAgent {
     } finally {
         if ($process) { $process.Dispose() }
         try {
-            Invoke-RestMethod -Uri ($env:STERM_SHELL_BRIDGE + "/finish") -Method Post -Headers $requestHeaders -ContentType "application/json; charset=utf-8" -Body (@{runtimeId=$launch.runtimeId} | ConvertTo-Json -Compress) -TimeoutSec 8 | Out-Null
+            Invoke-RestMethod -Uri ($env:STERM_SHELL_BRIDGE + "/finish") -Method Post -Headers $requestHeaders -ContentType "application/json; charset=utf-8" -Body (@{runtimeId=$launch.runtimeId} | ConvertTo-Json -Compress) -TimeoutSec 8 -ErrorAction Stop | Out-Null
         } catch { Write-Verbose "sTerm Agent 状态同步已断开" }
     }
 }

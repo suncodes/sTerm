@@ -1,5 +1,6 @@
 //! 当前 Shell 进程内的 Agent 包装与生命周期，不改写用户配置。
-use super::{launcher, State};
+use super::{hub::{Hub, SharedHub}, launcher, State};
+use crate::tunnel_process::{Job, ProcessExit};
 use axum::{extract::{ConnectInfo, DefaultBodyLimit, Path, State as AxumState}, http::{HeaderMap, StatusCode}, routing::post, Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -15,8 +16,26 @@ pub struct ShellState {
 struct Service { address: String, shutdown: Arc<tokio::sync::Notify> }
 impl Drop for Service { fn drop(&mut self) { self.shutdown.notify_one(); } }
 #[derive(Clone)]
-struct Binding { tab: u32, generation: u32, token: String }
-struct NativeProcess { tab: u32, generation: u32, program: PathBuf, job: Option<crate::tunnel_process::Job> }
+struct Binding { tab: u32, generation: u32, token: String, launch: Arc<tokio::sync::Mutex<()>> }
+struct NativeProcess { tab: u32, generation: u32, program: PathBuf, running: Option<RunningProcess> }
+struct RunningProcess { job: Job, exit: ProcessExit }
+
+impl RunningProcess {
+    fn start(pid: u32, parent: u32, program: &std::path::Path) -> Result<(Self, tokio::sync::oneshot::Receiver<()>), String> {
+        let job = Job::new()?;
+        let process = job.assign_native_child(pid, parent, program)?;
+        let (exit, exited) = ProcessExit::watch(process)?;
+        Ok((Self { job, exit }, exited))
+    }
+}
+
+fn finish_owned(owned: &mut HashMap<String, NativeProcess>, hub: &Hub, runtime: &str) {
+    if let Some(process) = owned.remove(runtime) {
+        hub.finish(runtime);
+        drop(process);
+    }
+}
+
 pub struct Bootstrap { pub script: PathBuf, pub address: String, pub token: String }
 #[derive(Deserialize)]
 struct LaunchRequest { agent: String, cwd: String, args: Vec<String> }
@@ -116,7 +135,9 @@ async fn launch(AxumState(app):AxumState<AppHandle>,Path(id):Path<String>,Connec
     let options=if request.agent=="codex"{codex_options(&request.args,&request.cwd)}else if interactive_claude(&request.args){Some(Options{cwd:request.cwd.clone(),tui:request.args.clone(),..Default::default()})}else{None};
     let Some(mut options)=options else{return Ok(Json(json!({"passthrough":true,"program":program,"message":"当前命令或参数使用原生 CLI，未启用 Agent 结构化接入。"})))};
     let state=app.state::<State>();
-    if state.hub.list(false)["sessions"].as_array().is_some_and(|rows|rows.iter().any(|row|row["tabId"]==binding.tab&&row["generation"]==binding.generation&&row["state"]!="exited")){return Err(failure("此终端已有 Agent 会话"))}
+    let _launch = binding.launch.lock().await;
+    authorized(&app,&id,&headers,peer)?;
+    state.shell.ensure_launch_available(&state.hub,binding.tab,binding.generation).map_err(failure)?;
     if !PathBuf::from(&options.cwd).is_absolute(){
         options.cwd=PathBuf::from(&request.cwd).join(&options.cwd).to_string_lossy().into_owned();
     }
@@ -127,8 +148,10 @@ async fn launch(AxumState(app):AxumState<AppHandle>,Path(id):Path<String>,Connec
         Ok(launch)=>launch,
         Err(message)=>return Ok(Json(json!({"passthrough":true,"program":program,"message":format!("Agent 接入未启用，继续使用原生 CLI：{message}")}))),
     };
-    if !app.state::<crate::AppState>().ptys.has_generation(binding.tab,binding.generation){state.hub.remove(&launch.runtime_id);return Err(failure("终端已关闭或替换"))}
-    state.shell.owned.lock().unwrap().insert(launch.runtime_id.clone(),NativeProcess{tab:binding.tab,generation:binding.generation,program:PathBuf::from(&launch.program),job:None});
+    let bindings = state.shell.bindings.lock().unwrap();
+    if !bindings.contains_key(&id) || !app.state::<crate::AppState>().ptys.has_generation(binding.tab,binding.generation){state.hub.remove(&launch.runtime_id);return Err(failure("终端已关闭或替换"))}
+    state.shell.owned.lock().unwrap().insert(launch.runtime_id.clone(),NativeProcess{tab:binding.tab,generation:binding.generation,program:PathBuf::from(&launch.program),running:None});
+    drop(bindings);
     let command_line=launch.args.iter().map(|arg|quote_argument(arg)).collect::<Vec<_>>().join(" ");
     Ok(Json(json!({"runtimeId":launch.runtime_id,"program":launch.program,"commandLine":command_line,"env":launch.env,"cwd":options.cwd})))
 }
@@ -136,19 +159,14 @@ async fn started(AxumState(app):AxumState<AppHandle>,Path(id):Path<String>,Conne
     let binding=authorized(&app,&id,&headers,peer)?;
     let state=app.state::<State>();
     let parent=app.state::<crate::AppState>().ptys.shell_pid(binding.tab,binding.generation).ok_or_else(||failure("原 Shell 已退出"))?;
-    let mut owned=state.shell.owned.lock().unwrap();
-    let process=owned.get_mut(&request.runtime_id).ok_or_else(||failure("Agent 启动记录失效"))?;
-    if process.tab!=binding.tab||process.generation!=binding.generation||process.job.is_some(){return Err(failure("Agent 启动记录不匹配"))}
-    let job=crate::tunnel_process::Job::new().map_err(failure)?;
-    job.assign_native_child(request.pid,parent,&process.program).map_err(failure)?;
-    process.job=Some(job);state.hub.set_end_capability(&request.runtime_id);
+    state.shell.register_started(&state.hub,&binding,&request,parent).map_err(failure)?;
     Ok(Json(json!({"ok":true})))
 }
 async fn finish(AxumState(app):AxumState<AppHandle>,Path(id):Path<String>,ConnectInfo(peer):ConnectInfo<SocketAddr>,headers:HeaderMap,Json(request):Json<Finished>)->Reply{
     let binding=authorized(&app,&id,&headers,peer)?;let state=app.state::<State>();
     let mut owned=state.shell.owned.lock().unwrap();
     if owned.get(&request.runtime_id).is_some_and(|p|p.tab==binding.tab&&p.generation==binding.generation){
-        owned.remove(&request.runtime_id);state.hub.finish(&request.runtime_id);
+        finish_owned(&mut owned,&state.hub,&request.runtime_id);
     }
     Ok(Json(json!({"ok":true})))
 }
@@ -162,6 +180,55 @@ async fn linux_finish(AxumState(app):AxumState<AppHandle>,Path(id):Path<String>,
     Ok(Json(json!({"ok":true})))
 }
 impl ShellState{
+    fn ensure_launch_available(&self, hub: &Hub, tab: u32, generation: u32) -> Result<(), String> {
+        let mut owned = self.owned.lock().unwrap();
+        let mut finished = Vec::new();
+        for (runtime, process) in owned.iter().filter(|(_,p)| p.tab == tab && p.generation == generation) {
+            if let Some(running) = &process.running {
+                if !running.exit.has_exited()? { return Err("此终端已有 Agent 会话".into()); }
+            }
+            // 同一 Shell 的 launch 已串行，未完成 started 的旧登记可以由新请求替换。
+            finished.push(runtime.clone());
+        }
+        for runtime in finished { finish_owned(&mut owned, hub, &runtime); }
+        if ["claude", "codex"].iter().any(|agent| hub.has_live_agent(tab, generation, agent)) {
+            return Err("此终端已有 Agent 会话".into());
+        }
+        Ok(())
+    }
+
+    fn register_started(&self, hub: &SharedHub, binding: &Binding, request: &Started, parent: u32) -> Result<(), String> {
+        let exited = {
+            let mut owned = self.owned.lock().unwrap();
+            let process = owned.get_mut(&request.runtime_id).ok_or("Agent 启动记录失效")?;
+            if process.tab != binding.tab || process.generation != binding.generation || process.running.is_some() {
+                return Err("Agent 启动记录不匹配".into());
+            }
+            match RunningProcess::start(request.pid, parent, &process.program) {
+                Ok((running, exited)) => {
+                    process.running = Some(running);
+                    hub.set_end_capability(&request.runtime_id);
+                    exited
+                }
+                Err(error) => {
+                    finish_owned(&mut owned, hub, &request.runtime_id);
+                    return Err(error);
+                }
+            }
+        };
+        let owned = Arc::downgrade(&self.owned);
+        let hub = hub.clone();
+        let runtime = request.runtime_id.clone();
+        tokio::spawn(async move {
+            if exited.await.is_ok() {
+                if let Some(owned) = owned.upgrade() {
+                    finish_owned(&mut owned.lock().unwrap(), &hub, &runtime);
+                }
+            }
+        });
+        Ok(())
+    }
+
     pub async fn bootstrap(&self,app:&AppHandle,tab:u32,generation:u32)->Result<Option<Bootstrap>,String>{
         let directory=crate::app_dirs::directory(app,"data")?.join("agent-runtime").join("shell");
         fs::create_dir_all(&directory).map_err(|e|e.to_string())?;
@@ -178,7 +245,7 @@ impl ShellState{
         }
         let id=uuid::Uuid::new_v4().simple().to_string();
         let token=format!("{}{}",uuid::Uuid::new_v4().simple(),uuid::Uuid::new_v4().simple());
-        self.bindings.lock().unwrap().insert(id.clone(),Binding{tab,generation,token:token.clone()});
+        self.bindings.lock().unwrap().insert(id.clone(),Binding{tab,generation,token:token.clone(),launch:Arc::new(tokio::sync::Mutex::new(()))});
         Ok(Some(Bootstrap{script,address:format!("{}/shell/{id}",service.as_ref().unwrap().address),token}))
     }
     pub fn stop(&self){self.bindings.lock().unwrap().clear();self.owned.lock().unwrap().clear();}
@@ -189,12 +256,129 @@ impl ShellState{
     pub fn end(&self,runtime:&str)->Result<(),String>{
         let owned=self.owned.lock().unwrap();
         let process=owned.get(runtime).ok_or("此 Agent 不是由当前 Shell 接入的进程")?;
-        process.job.as_ref().ok_or("Agent 尚未启动完成")?.terminate()
+        process.running.as_ref().ok_or("Agent 尚未启动完成")?.job.terminate()
     }
 }
 #[cfg(test)]
 mod tests{
     use super::*;
+    use crate::tunnel_process::tests::{ping_executable, sleeper};
+    use std::{os::windows::io::AsRawHandle, process::Child, time::Duration};
+    use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject};
+
+    struct TestChild(Child);
+
+    impl TestChild {
+        fn wait(&mut self) {
+            assert_eq!(unsafe { WaitForSingleObject(self.0.as_raw_handle(), 5000) }, WAIT_OBJECT_0);
+            self.0.wait().unwrap();
+        }
+    }
+
+    impl Drop for TestChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn test_binding(tab: u32, generation: u32) -> Binding {
+        Binding { tab, generation, token: String::new(), launch: Default::default() }
+    }
+
+    fn pending(shell: &ShellState, hub: &Hub, binding: &Binding) -> String {
+        let (runtime, _) = hub.register("codex", binding.tab, binding.generation, "D:/probe".into());
+        shell.owned.lock().unwrap().insert(runtime.clone(), NativeProcess {
+            tab: binding.tab, generation: binding.generation, program: ping_executable(), running: None,
+        });
+        runtime
+    }
+
+    fn start_process(shell: &ShellState, hub: &SharedHub, binding: &Binding) -> (String, TestChild) {
+        let runtime = pending(shell, hub, binding);
+        let child = TestChild(sleeper(ping_executable()).spawn().unwrap());
+        let request = Started { runtime_id: runtime.clone(), pid: child.0.id() };
+        shell.register_started(hub, binding, &request, std::process::id()).unwrap();
+        (runtime, child)
+    }
+
+    #[tokio::test]
+    async fn process_exit_finishes_without_shell_callback() {
+        let shell = ShellState::default();
+        let hub = Arc::new(Hub::default());
+        let binding = test_binding(1, 2);
+        let (runtime, mut child) = start_process(&shell, &hub, &binding);
+        let (other, mut other_child) = start_process(&shell, &hub, &test_binding(2, 2));
+        hub.disconnect(&runtime);
+        assert!(shell.ensure_launch_available(&hub, 1, 2).is_err());
+
+        child.0.kill().unwrap();
+        child.wait();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let changed = hub.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if !hub.is_alive(&runtime) { break; }
+                changed.await;
+            }
+        }).await.unwrap();
+
+        let ended = hub.snapshot(&runtime, false).unwrap();
+        assert_eq!(ended.state, "exited");
+        assert!(!shell.owned.lock().unwrap().contains_key(&runtime));
+        finish_owned(&mut shell.owned.lock().unwrap(), &hub, &runtime);
+        assert_eq!(hub.snapshot(&runtime, false).unwrap().seq, ended.seq);
+        assert!(shell.ensure_launch_available(&hub, 1, 2).is_ok());
+        assert!(hub.is_alive(&other));
+        assert!(other_child.0.try_wait().unwrap().is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn launch_reclaims_exited_handle_before_notification_task_runs() {
+        let shell = ShellState::default();
+        let hub = Arc::new(Hub::default());
+        let binding = test_binding(1, 2);
+        let (runtime, mut child) = start_process(&shell, &hub, &binding);
+        child.0.kill().unwrap();
+        child.wait();
+        // 当前线程尚未让出执行权，退出通知的 Rust 任务仍未处理。
+        assert!(hub.is_alive(&runtime));
+        assert!(shell.ensure_launch_available(&hub, 1, 2).is_ok());
+        assert_eq!(hub.snapshot(&runtime, false).unwrap().state, "exited");
+        let next = pending(&shell, &hub, &binding);
+        tokio::task::yield_now().await;
+        assert!(hub.is_alive(&next));
+    }
+
+    #[test]
+    fn launch_replaces_unstarted_record_and_rejects_late_started() {
+        let shell = ShellState::default();
+        let hub = Arc::new(Hub::default());
+        let binding = test_binding(1, 2);
+        let runtime = pending(&shell, &hub, &binding);
+        assert!(shell.ensure_launch_available(&hub, 1, 2).is_ok());
+        let next = pending(&shell, &hub, &binding);
+        let request = Started { runtime_id: runtime.clone(), pid: 0 };
+        assert!(shell.register_started(&hub, &binding, &request, std::process::id()).is_err());
+        assert!(!hub.is_alive(&runtime));
+        assert!(hub.is_alive(&next));
+    }
+
+    #[tokio::test]
+    async fn retiring_tab_cancels_wait_and_preserves_new_generation() {
+        let shell = ShellState::default();
+        let hub = Arc::new(Hub::default());
+        let (runtime, mut child) = start_process(&shell, &hub, &test_binding(1, 2));
+        shell.retire(1, 2);
+        hub.retire(1, 2);
+        child.wait();
+        let next = pending(&shell, &hub, &test_binding(1, 3));
+        tokio::task::yield_now().await;
+        assert!(hub.snapshot(&runtime, false).is_err());
+        assert!(hub.is_alive(&next));
+    }
+
     #[test]fn codex_flags_are_forwarded_without_losing_native_settings(){
         let args=vec!["-m".into(),"custom-model".into(),"-C".into(),"D:/work project".into(),"-s".into(),"workspace-write".into()];
         let options=codex_options(&args,"D:/old").unwrap();

@@ -103,13 +103,22 @@ assert session(911) is None and children(first)[0]["ProcessId"]==child_a["Proces
 access.write_text('{"enabled":true}',encoding="utf8")
 assert children(second)[0]["ProcessId"]==child_b["ProcessId"] and session(911) is None
 stop(911,second)
+# 仅在本次隔离 Shell 内丢弃首次退出上报，验证宿主依靠进程退出通知完成清理。
+send(911, "function global:Invoke-RestMethod { [CmdletBinding()] param([string]$Uri,[string]$Method,[hashtable]$Headers,[string]$ContentType,[string]$Body,[int]$TimeoutSec); "
+          "if ($Uri.EndsWith('/finish') -and -not $global:STERM_TEST_FINISH_SKIPPED) { $global:STERM_TEST_FINISH_SKIPPED=$true; Write-Host ('STERM_TEST_'+'FINISH_SKIPPED'); return }; "
+          "Microsoft.PowerShell.Utility\\Invoke-RestMethod @PSBoundParameters }; Write-Output ('STERM_TEST_'+'FINISH_PROBE_READY')")
+wait(lambda:"STERM_TEST_FINISH_PROBE_READY" in screen(911))
 child_b,args_b=launch(911,second,'codex -C ".\\nested\\.."',attached=True)
 assert cwd(args_b[args_b.index("-C")+1])==cwd(project_b) and cwd(snapshot(911)["cwd"])==cwd(project_b)
 print("PASS automatic access can change on an existing shell; disabled access stays native and relative -C resolves per workspace",flush=True)
 ready(911);send(911,"/rename ACCESS_PROJECT_B");time.sleep(1);send(911,"PROJECT_B_ONLY")
 wait(lambda:"PROJECT_B_ONLY" in json.dumps(snapshot(911)["items"]) and snapshot(911)["state"]=="idle")
-stop(910,first);stop(911,second)
-old_b=next(row for row in rows() if row["tabId"]==911)
+stop(910,first)
+wait(lambda:any(row["tabId"]==910 and row["state"]=="exited" for row in rows()))
+send(911,"/exit");wait(lambda:not children(second),18)
+wait(lambda:"STERM_TEST_FINISH_SKIPPED" in screen(911))
+old_b=wait(lambda:next((row for row in rows() if row["tabId"]==911 and row["state"]=="exited"),None))
+print("PASS Ctrl+C and a native exit with the finish request deliberately skipped both close the managed runtime",flush=True)
 launch(911,second,"codex resume "+old_b["sessionId"],attached=True);ready(911);send(911,"/resume")
 picker=wait(lambda:(value if "Resume a previous session" in value and "ACCESS_PROJECT_B" in value else None) if (value:=screen(911)) else None)
 assert "ACCESS_PROJECT_A" not in picker,picker

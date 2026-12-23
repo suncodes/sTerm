@@ -11,6 +11,18 @@ const MOD: &str = include_str!("../../../integrations/claude-mod/hooks/register.
 #[serde(rename_all = "camelCase")]
 pub struct Launch { pub runtime_id: String, pub program: String, pub args: Vec<String>, pub env: Vec<(String, String)> }
 
+struct PendingRuntime<'a> {
+    hub: &'a super::hub::Hub,
+    runtime: &'a str,
+    prepared: bool,
+}
+
+impl Drop for PendingRuntime<'_> {
+    fn drop(&mut self) {
+        if !self.prepared { self.hub.remove(self.runtime); }
+    }
+}
+
 pub struct CodexServer { pub endpoint: String, pub token_env: String, pub token: String, pub client: Arc<Client>, pub process: Child, _job: crate::tunnel_process::Job }
 impl Drop for CodexServer { fn drop(&mut self) { let _ = self.process.kill(); let _ = self.process.wait(); } }
 
@@ -91,6 +103,8 @@ pub async fn prepare_arguments(app: &AppHandle, state: &State, tab: u32, generat
         if state.hub.has_session(agent, id) { return Err("此会话已经在当前 sTerm 中运行，请切换到已有会话".into()); }
     }
     let (runtime, token) = state.hub.register(agent, tab, generation, cwd.into());
+    // HTTP 请求取消时也释放尚未完成准备的 Hub 登记。
+    let mut pending = PendingRuntime { hub: &state.hub, runtime: &runtime, prepared: false };
     let result: Result<Launch, String> = async {
         if agent == "claude" {
             let address = state.bridge().await?;
@@ -119,6 +133,6 @@ pub async fn prepare_arguments(app: &AppHandle, state: &State, tab: u32, generat
             Ok(Launch { runtime_id: runtime.clone(), program: program.to_string_lossy().into_owned(), args, env: vec![(env_name, token)] })
         }
     }.await;
-    if result.is_err() { state.hub.remove(&runtime); }
+    pending.prepared = result.is_ok();
     result
 }

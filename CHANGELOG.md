@@ -4,6 +4,13 @@ All notable changes to sTerm are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.8] - 2026-12-23
+
+### Fixed
+
+- Reclaim managed Windows Agent sessions on native process exit, including when Ctrl+C interrupts the Shell's completion request, and allow the same terminal to launch or resume an Agent again.
+- Stop PowerShell Agent launches immediately when the host rejects a request and report the original error.
+
 ## [0.3.7] - 2026-12-21
 
 ### Fixed

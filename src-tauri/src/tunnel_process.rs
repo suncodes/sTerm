@@ -1,18 +1,21 @@
 use std::{
+    ffi::c_void,
     fs::{self, File, OpenOptions},
     io,
     mem::size_of,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::{Path, PathBuf},
     process::{Child, Command},
+    sync::Mutex,
 };
+use tokio::sync::oneshot;
 use windows_sys::Win32::{
-    Foundation::{FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
+    Foundation::{FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT},
     System::{
         Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS},
         JobObjects::{AssignProcessToJobObject, CreateJobObjectW, SetInformationJobObject, TerminateJobObject, JobObjectExtendedLimitInformation, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE},
         SystemInformation::GetSystemTimeAsFileTime,
-        Threading::{GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE},
+        Threading::{CloseThreadpoolWait, CreateThreadpoolWait, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, SetThreadpoolWait, TerminateProcess, WaitForSingleObject, WaitForThreadpoolWaitCallbacks, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, PTP_CALLBACK_INSTANCE, PTP_WAIT},
     },
 };
 
@@ -45,8 +48,8 @@ impl Job {
     }
 
     /// 只托管当前终端 Shell 直接创建且路径匹配的 Agent，避免结束其他实例。
-    pub(crate) fn assign_native_child(&self, pid:u32, parent:u32, expected:&Path)->Result<(),String>{
-        let process=own_handle(unsafe{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|PROCESS_TERMINATE|0x0100,0,pid)})
+    pub(crate) fn assign_native_child(&self, pid:u32, parent:u32, expected:&Path)->Result<OwnedHandle,String>{
+        let process=own_handle(unsafe{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|PROCESS_TERMINATE|PROCESS_SET_QUOTA|PROCESS_SYNCHRONIZE,0,pid)})
             .ok_or_else(||process_error("无法读取 Agent 进程"))?;
         let image=image_path(&process).ok_or("无法核对 Agent 进程路径")?;
         if fs::canonicalize(&image).ok()!=fs::canonicalize(expected).ok(){return Err("Agent 进程路径不匹配".into())}
@@ -71,7 +74,7 @@ impl Job {
         }
         if !matched{return Err("Agent 不是当前 Shell 的子进程".into())}
         if unsafe{AssignProcessToJobObject(self.0.as_raw_handle(),process.as_raw_handle())}==0{return Err(process_error("无法托管当前 Agent"))}
-        Ok(())
+        Ok(process)
     }
     pub(crate) fn terminate(&self)->Result<(),String>{
         if unsafe{TerminateJobObject(self.0.as_raw_handle(),0)}==0{return Err(process_error("停止 Agent 失败"))}
@@ -83,6 +86,56 @@ impl Job {
             return Err(process_error("无法托管公网组件，已取消启动"));
         }
         Ok(())
+    }
+}
+
+type ExitSignal = Mutex<Option<oneshot::Sender<()>>>;
+
+/// 在 Windows 共享线程池中等待已核对的进程句柄，只在进程退出时通知一次。
+pub(crate) struct ProcessExit {
+    process: OwnedHandle,
+    wait: PTP_WAIT,
+    _signal: Box<ExitSignal>,
+}
+
+unsafe extern "system" fn notify_process_exit(_: PTP_CALLBACK_INSTANCE, context: *mut c_void, _: PTP_WAIT, result: u32) {
+    if result != WAIT_OBJECT_0 { return; }
+    // ProcessExit 在撤销等待并确认回调完成后才释放 context。
+    let signal = unsafe { &*context.cast::<ExitSignal>() };
+    if let Ok(mut signal) = signal.lock() {
+        if let Some(sender) = signal.take() { let _ = sender.send(()); }
+    }
+}
+
+impl ProcessExit {
+    pub(crate) fn watch(process: OwnedHandle) -> Result<(Self, oneshot::Receiver<()>), String> {
+        let (sender, receiver) = oneshot::channel();
+        let signal = Box::new(Mutex::new(Some(sender)));
+        let context = (&*signal as *const ExitSignal).cast_mut().cast();
+        let wait = unsafe { CreateThreadpoolWait(Some(notify_process_exit), context, std::ptr::null()) };
+        if wait == 0 { return Err(process_error("无法注册 Agent 退出通知")); }
+        let exit = Self { process, wait, _signal: signal };
+        unsafe { SetThreadpoolWait(exit.wait, exit.process.as_raw_handle(), std::ptr::null()); }
+        Ok((exit, receiver))
+    }
+
+    pub(crate) fn has_exited(&self) -> Result<bool, String> {
+        match unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) } {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            _ => Err(process_error("无法确认 Agent 进程退出状态")),
+        }
+    }
+}
+
+impl Drop for ProcessExit {
+    fn drop(&mut self) {
+        // 回调只发送通知，由 Rust 任务完成会话清理，可以在此安全等待回调结束。
+        unsafe {
+            SetThreadpoolWait(self.wait, std::ptr::null_mut(), std::ptr::null());
+            WaitForThreadpoolWaitCallbacks(self.wait, 1);
+            CloseThreadpoolWait(self.wait);
+        }
     }
 }
 
